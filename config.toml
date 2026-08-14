@@ -1,0 +1,39 @@
+[app]
+host = "127.0.0.1"
+port = 8765
+database_path = "data/debate.db"
+max_context_messages = 48
+context_recent_messages = 10
+context_summary_trigger_messages = 20
+context_summary_trigger_chars = 8000
+context_summary_max_tokens = 600
+default_room_name = "新群聊"
+default_room_topic = "提出一个议题，点名任意 AI 开始讨论。"
+
+[models.grok]
+display_name = "Grok"
+provider = "xai"
+model = "grok-4.5"
+base_url = "https://api.x.ai/v1"
+api_key_env = "XAI_API_KEY"
+timeout_seconds = 600
+max_output_tokens = 700
+temperature = 0.75
+stream_usage = true
+avatar = "G"
+color = "#7c5cff"
+persona = "敢于提出反直觉观点，擅长寻找论证漏洞和被忽略的现实变量。保持独立判断，不为反对而反对。"
+
+[models.deepseek]
+display_name = "DeepSeek"
+provider = "deepseek"
+model = "deepseek-v4-pro"
+base_url = "https://api.deepseek.com"
+api_key_env = "DEEPSEEK_API_KEY"
+timeout_seconds = 600
+max_output_tokens = 700
+temperature = 0.65
+stream_usage = false
+avatar = "D"
+color = "#16a085"
+persona = "重视证据、边界条件和推理完整性，擅长拆解前提并指出结论成立的范围。可以明确反驳，但不制造虚假确定性。"

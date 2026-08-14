@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>{{ app_name }}</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css?v=20260812-7">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark">AI</div>
+        <div>
+          <h1>AI 群聊</h1>
+          <p>多模型讨论</p>
+        </div>
+      </div>
+
+      <div class="create-actions">
+        <button class="new-room-button" id="new-room-button" type="button">
+          <span>＋</span> 创建群聊
+        </button>
+        <button class="new-room-button" id="new-social-room-button" type="button">
+          <span>＋</span> 创建场景
+        </button>
+        <button class="new-room-button" id="agent-library-button" type="button">
+          <span>＋</span> 创建角色
+        </button>
+      </div>
+
+      <div class="sidebar-label">会话与场景</div>
+      <nav class="room-list" id="room-list" aria-label="会话与场景列表"></nav>
+
+      <div class="sidebar-footer">
+        <span class="status-dot"></span>
+        <span>仅在本机运行</span>
+      </div>
+    </aside>
+
+    <main class="main-panel">
+      <header class="chat-header">
+        <button class="mobile-menu-button" id="mobile-menu-button" type="button" aria-label="打开群聊列表">☰</button>
+        <div class="chat-title-wrap">
+          <div class="chat-title-line">
+          <h2 id="room-title">正在加载群聊…</h2>
+            <span class="mode-badge">单步模式</span>
+          </div>
+          <p id="room-topic">普通消息不会自动触发 AI，点名谁才由谁回答。</p>
+        </div>
+        <div class="header-actions">
+          <a class="icon-button" id="export-button" href="#" title="导出 Markdown" aria-label="导出群聊">⇩</a>
+          <button class="icon-button" id="settings-button" type="button" title="设置" aria-label="设置">⚙</button>
+        </div>
+      </header>
+
+      <section class="chat-scroll" id="chat-scroll">
+        <div class="welcome-card" id="welcome-card">
+          <div class="welcome-seal">AI</div>
+          <h3 id="welcome-title">开始一场多 AI 讨论</h3>
+          <p id="welcome-description">普通消息只进入群聊。输入 <strong>@</strong> 选择一个 AI，或者在下方直接指定下一位发言人。</p>
+          <div class="welcome-participants hidden" id="welcome-participants"></div>
+          <button class="primary-button hidden" id="welcome-start-button" type="button">▶ 启动自然交谈</button>
+        </div>
+        <div class="message-list" id="message-list"></div>
+      </section>
+
+      <section class="composer-panel">
+        <div class="reply-banner hidden" id="reply-banner">
+          <div>
+            <span>正在引用</span>
+            <strong id="reply-name"></strong>
+            <p id="reply-text"></p>
+          </div>
+          <button id="cancel-reply" type="button" aria-label="取消引用">×</button>
+        </div>
+
+        <div class="style-row" aria-label="本次发言风格">
+          <span class="style-label">本次风格</span>
+          <div class="style-chips" id="style-chips">
+            <button class="style-chip active" data-style="natural" type="button">自然</button>
+            <button class="style-chip" data-style="brief" type="button">简短</button>
+            <button class="style-chip" data-style="sharp" type="button">尖锐反驳</button>
+            <button class="style-chip" data-style="evidence" type="button">追问证据</button>
+            <button class="style-chip" data-style="uncertain" type="button">增加不确定性</button>
+            <button class="style-chip" data-style="counterexample" type="button">给出反例</button>
+            <button class="style-chip" data-style="new_angle" type="button">换个角度</button>
+            <button class="style-chip" data-style="steelman" type="button">钢人化</button>
+          </div>
+        </div>
+
+        <div class="speaker-row">
+          <span class="speaker-label">下一位</span>
+          <div class="speaker-buttons" id="speaker-buttons"></div>
+          <button class="stop-button hidden" id="stop-button" type="button">■ 停止生成</button>
+        </div>
+
+        <div class="director-row hidden" id="director-row">
+          <div class="director-status">
+            <span class="director-dot" id="director-dot"></span>
+            <strong id="director-status-text">混合 Director 已暂停</strong>
+            <small id="director-next-hint">启动后由本地千问理解情景、规则层分配发言机会</small>
+          </div>
+          <label>活跃度
+            <input id="room-activity" type="range" min="1" max="5" value="3">
+            <output id="room-activity-output">适中</output>
+          </label>
+          <button class="secondary-button" id="director-toggle" type="button">▶ 启动讨论</button>
+        </div>
+
+        <form class="composer" id="composer-form">
+          <div class="mention-menu hidden" id="mention-menu" role="listbox"></div>
+          <textarea id="message-input" rows="2" maxlength="20000" placeholder="输入消息，或使用 @ 点名一个 AI…" aria-label="群聊消息"></textarea>
+          <div class="composer-bottom">
+            <div class="composer-hint"><kbd>Enter</kbd> 发送 · <kbd>Shift</kbd>+<kbd>Enter</kbd> 换行</div>
+            <button class="send-button" id="send-button" type="submit">发送</button>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <div class="modal-backdrop hidden" id="room-modal">
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="room-modal-title">
+      <div class="modal-header">
+        <div>
+          <span class="eyebrow">NEW CHAT</span>
+          <h3 id="room-modal-title">创建群聊</h3>
+        </div>
+        <button class="modal-close" data-close-modal="room-modal" type="button">×</button>
+      </div>
+      <form id="room-form">
+        <label>群聊名称<input id="new-room-name" maxlength="80" value="新议题" required></label>
+        <label>初始议题<textarea id="new-room-topic" rows="3" maxlength="10000" placeholder="讨论什么？也可以稍后再说。"></textarea></label>
+        <label>讨论气氛<input id="new-room-style" maxlength="2000" value="自然、坦率、像三个人真实交谈"></label>
+        <label>交流模式
+          <select id="new-room-mode">
+            <option value="centered" selected>有中心讨论</option>
+            <option value="uncentered">无中心讨论</option>
+          </select>
+          <small>有中心：围绕最近一次主持人发言；无中心：平等接棒上一位。</small>
+        </label>
+        <label>分歧强度
+          <select id="new-room-disagreement">
+            <option value="1">温和：优先澄清和补充</option>
+            <option value="2" selected>平衡：有依据地反驳</option>
+            <option value="3">尖锐：主动寻找漏洞</option>
+            <option value="4">红队：尽力检验和推翻</option>
+          </select>
+        </label>
+        <fieldset class="profile-picker-fieldset">
+          <legend>加入群聊的 AI</legend>
+          <div class="profile-picker" id="new-room-profiles"></div>
+        </fieldset>
+        <button class="primary-button" type="submit">创建并进入</button>
+      </form>
+    </section>
+  </div>
+
+  <div class="modal-backdrop hidden" id="settings-modal">
+    <section class="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+      <div class="modal-header">
+        <div>
+          <span class="eyebrow">CHAT SETTINGS</span>
+          <h3 id="settings-modal-title">群聊设置</h3>
+        </div>
+        <button class="modal-close" data-close-modal="settings-modal" type="button">×</button>
+      </div>
+      <form id="settings-form">
+        <div class="settings-grid">
+          <label><span id="settings-name-label">群聊名称</span><input id="settings-name" maxlength="80" required></label>
+          <label id="settings-mode-row">交流模式
+            <select id="settings-mode">
+              <option value="centered">有中心讨论</option>
+              <option value="uncentered">无中心讨论</option>
+            </select>
+          </label>
+          <label id="settings-disagreement-row">分歧强度
+            <select id="settings-disagreement">
+              <option value="1">温和</option>
+              <option value="2">平衡</option>
+              <option value="3">尖锐</option>
+              <option value="4">红队</option>
+            </select>
+          </label>
+        </div>
+        <label><span id="settings-topic-label">当前议题</span><textarea id="settings-topic" rows="3" maxlength="10000"></textarea></label>
+        <label><span id="settings-style-label">讨论气氛</span><textarea id="settings-style" rows="2" maxlength="2000"></textarea></label>
+        <div class="settings-section-header">
+          <div><strong id="settings-participants-title">当前群聊参与者</strong><small id="settings-participants-hint">名称和人格可按群聊单独调整</small></div>
+        </div>
+        <div class="participant-settings" id="participant-settings"></div>
+        <div class="settings-section-header">
+          <div><strong>AI 配置</strong><small>创建任意 OpenAI 兼容 API，密钥仅保存在本机</small></div>
+          <button class="secondary-button" id="new-ai-button" type="button">＋ 创建 AI</button>
+        </div>
+        <div class="profile-list" id="profile-list"></div>
+        <button class="primary-button" type="submit">保存设置</button>
+      </form>
+    </section>
+  </div>
+
+  <div class="modal-backdrop hidden" id="social-room-modal">
+    <section class="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="social-room-modal-title">
+      <div class="modal-header">
+        <div>
+          <span class="eyebrow">SOCIAL SIMULATION</span>
+          <h3 id="social-room-modal-title">创建现实场景</h3>
+        </div>
+        <button class="modal-close" data-close-modal="social-room-modal" type="button">×</button>
+      </div>
+      <form id="social-room-form">
+        <div class="settings-grid">
+          <label>场景名称<input id="social-room-name" maxlength="80" value="新的社会模拟" required></label>
+          <label>我的参与方式
+            <select id="social-user-mode">
+              <option value="moderator" selected>调节者</option>
+              <option value="participant">普通参与者</option>
+            </select>
+          </label>
+          <label>交谈活跃度
+            <select id="social-activity-level">
+              <option value="1">很低 · 约 30 秒一轮</option>
+              <option value="2">较低 · 约 18 秒一轮</option>
+              <option value="3" selected>适中 · 约 10 秒一轮</option>
+              <option value="4">活跃 · 约 5 秒一轮</option>
+              <option value="5">很活跃 · 约 2 秒一轮</option>
+            </select>
+          </label>
+        </div>
+        <div class="scene-generator">
+          <div>
+            <strong>现实场景</strong>
+            <small>第一栏描述你想模拟什么，第二栏手写模型如何扩写。</small>
+          </div>
+          <button class="secondary-button" id="expand-scene-button" type="button">✦ AI 扩写场景</button>
+          <textarea id="social-room-topic" rows="5" maxlength="10000" placeholder="场景描述，例如：老旧小区准备加装电梯，几位居民和社区工作人员晚饭后在活动室协商。"></textarea>
+          <input id="scene-generation-control" maxlength="2000" placeholder="生成控制（手动输入），例如：更小众、更发散；或保守写实、详尽一些">
+        </div>
+        <label>现场气氛<input id="social-room-style" maxlength="2000" value="自然的面对面交谈，允许停顿、误解、合作和分歧"></label>
+        <fieldset class="profile-picker-fieldset">
+          <legend>邀请角色</legend>
+          <div class="empty-picker hidden" id="social-agent-empty">角色库还是空的。请先使用左侧“创建角色”。</div>
+          <div class="agent-picker" id="social-room-agents"></div>
+        </fieldset>
+        <div class="mvp-note">混合 Director 由本地千问理解社会情景，再由规则层分配开口机会；模型异常时自动退回纯规则。</div>
+        <div class="scene-form-actions">
+          <button class="secondary-button" id="advanced-scene-button" type="button">高级场景</button>
+          <button class="primary-button" type="submit">创建并进入场景</button>
+        </div>
+      </form>
+    </section>
+  </div>
+
+  <div class="modal-backdrop hidden" id="advanced-scene-modal">
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="advanced-scene-title">
+      <div class="modal-header">
+        <div>
+          <span class="eyebrow">NEXT VERSION</span>
+          <h3 id="advanced-scene-title">高级场景</h3>
+        </div>
+        <button class="modal-close" data-close-modal="advanced-scene-modal" type="button">×</button>
+      </div>
+      <div class="advanced-placeholder">
+        <p>下一版将在这里结合已选角色，设计具有信息差的复杂社会关系和背景信息。</p>
+        <small>计划包含公共背景、角色私有信息、关系网络与可追踪的信息流。当前按钮仅作入口占位，不会修改场景内容。</small>
+      </div>
+    </section>
+  </div>
+
+  <div class="modal-backdrop hidden" id="agent-library-modal">
+    <section class="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="agent-library-title">
+      <div class="modal-header">
+        <div>
+          <span class="eyebrow">ROLE LIBRARY</span>
+          <h3 id="agent-library-title">角色库</h3>
+        </div>
+        <button class="modal-close" data-close-modal="agent-library-modal" type="button">×</button>
+      </div>
+      <div class="library-toolbar">
+        <p>角色与模型连接分离；角色进入场景后会保存独立快照。</p>
+        <button class="primary-button" id="new-agent-template-button" type="button">＋ 新建角色</button>
+      </div>
+      <div class="agent-library-list" id="agent-library-list"></div>
+      <div class="empty-library hidden" id="agent-library-empty">还没有角色。创建第一个具有知识边界和现实目标的参与者。</div>
+    </section>
+  </div>
+
+  <div class="modal-backdrop hidden" id="agent-modal">
+    <section class="modal agent-editor-modal" role="dialog" aria-modal="true" aria-labelledby="agent-modal-title">
+      <div class="modal-header">
+        <div>
+          <span class="eyebrow">ROLE EDITOR</span>
+          <h3 id="agent-modal-title">创建角色</h3>
+        </div>
+        <button class="modal-close" data-close-modal="agent-modal" type="button">×</button>
+      </div>
+      <form id="agent-form">
+        <input id="agent-id" type="hidden">
+        <section class="agent-generator">
+          <div>
+            <strong>本地角色生成器</strong>
+            <small>第一栏描述人物，第二栏手写生成取向；预览不会自动保存。</small>
+          </div>
+          <textarea id="agent-generator-idea" rows="2" maxlength="4000" placeholder="例如：一位反对旧区改造、但并不敌视开发商的老居民"></textarea>
+          <input id="agent-generator-control" maxlength="2000" placeholder="生成控制（可选，手动输入），例如：发散、小众、不典型；或保守写实、详尽一些">
+          <button class="secondary-button" id="generate-agent-button" type="button">✦ 生成角色草稿</button>
+        </section>
+        <div class="role-basics-grid">
+          <label>角色名称<input id="agent-name" maxlength="60" placeholder="例如：林岚" required></label>
+          <label>默认模型<select id="agent-profile" required></select></label>
+          <label>头像文字<input id="agent-avatar" maxlength="3" value="角"></label>
+          <label>颜色<input id="agent-color" type="color" value="#2b7fff"></label>
+        </div>
+        <div class="form-section-title">身份与认知</div>
+        <label>一句话身份<input id="agent-identity" maxlength="2000" placeholder="职业、社会角色或处境，不必写完整传记"></label>
+        <div class="role-two-columns">
+          <label>经历背景<textarea id="agent-background" rows="3" maxlength="4000" placeholder="哪些经历持续影响其判断？"></textarea></label>
+          <label>知识与经验<textarea id="agent-expertise" rows="3" maxlength="2000" placeholder="真正熟悉什么，而不只是一个专业标签"></textarea></label>
+        </div>
+        <div class="form-section-title">驱动力与边界</div>
+        <div class="role-two-columns">
+          <label>长期目标<textarea id="agent-goals" rows="3" maxlength="2000" placeholder="希望推动、维护或避免什么？"></textarea></label>
+          <label>价值取向<textarea id="agent-values" rows="3" maxlength="2000" placeholder="判断得失时优先看重什么？"></textarea></label>
+        </div>
+        <label>局限与知识盲区<textarea id="agent-limitations" rows="3" maxlength="2000" placeholder="不了解什么、容易忽略什么、在哪些情况下会误判？"></textarea></label>
+        <label>表达习惯<textarea id="agent-communication-style" rows="2" maxlength="2000" placeholder="描述自然语言习惯，不写“每轮必须……”之类行为脚本"></textarea></label>
+        <div class="form-section-title">柔性倾向 <small>仅作为行为权重，不是硬规则</small></div>
+        <div class="trait-grid">
+          <label>开放性 <output id="agent-openness-output">50</output><input id="agent-openness" type="range" min="0" max="100" value="50"></label>
+          <label>主动性 <output id="agent-initiative-output">50</output><input id="agent-initiative" type="range" min="0" max="100" value="50"></label>
+          <label>合作倾向 <output id="agent-cooperation-output">50</output><input id="agent-cooperation" type="range" min="0" max="100" value="50"></label>
+          <label>冲突敏感度 <output id="agent-conflict-output">50</output><input id="agent-conflict" type="range" min="0" max="100" value="50"></label>
+        </div>
+        <button class="primary-button" id="agent-submit-button" type="submit">创建角色</button>
+      </form>
+    </section>
+  </div>
+
+  <div class="modal-backdrop hidden" id="ai-modal">
+    <section class="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="ai-modal-title">
+      <div class="modal-header">
+        <div>
+          <span class="eyebrow">AI CONNECTION</span>
+          <h3 id="ai-modal-title">创建 AI</h3>
+        </div>
+        <button class="modal-close" data-close-modal="ai-modal" type="button">×</button>
+      </div>
+      <form id="ai-form">
+        <input id="ai-profile-id" type="hidden">
+        <div class="settings-grid">
+          <label>AI 名称<input id="ai-name" maxlength="40" placeholder="例如：研究助手" required></label>
+          <label>连接预设
+            <select id="ai-provider">
+              <option value="custom">自定义 / OpenAI 兼容</option>
+              <option value="openai">OpenAI</option>
+              <option value="xai">xAI</option>
+              <option value="deepseek">DeepSeek</option>
+              <option value="qwen">通义千问 / 阿里云百炼</option>
+              <option value="openrouter">OpenRouter</option>
+              <option value="ollama">Ollama（本地）</option>
+            </select>
+          </label>
+        </div>
+        <label>API Base URL<input id="ai-base-url" maxlength="1000" placeholder="https://api.example.com/v1" required></label>
+        <label>模型 ID<input id="ai-model-name" maxlength="200" placeholder="供应商提供的实际模型 ID" required></label>
+        <label>API Key
+          <input id="ai-api-key" type="password" maxlength="4000" autocomplete="new-password" placeholder="填写密钥；编辑时留空表示不修改">
+          <small id="ai-key-status">密钥不会返回到浏览器或显示在聊天记录中。</small>
+        </label>
+        <div class="profile-appearance-grid">
+          <label>头像文字<input id="ai-avatar" maxlength="3" value="AI"></label>
+          <label>颜色<input id="ai-color" type="color" value="#2b7fff"></label>
+          <label>温度<input id="ai-temperature" type="number" min="0" max="2" step="0.1" value="0.7"></label>
+          <label>最大输出 token<input id="ai-max-tokens" type="number" min="64" max="128000" value="700"></label>
+        </div>
+        <label>思考倾向与人格<textarea id="ai-persona" rows="3" maxlength="4000">保持独立判断，清楚表达观点。</textarea></label>
+        <label class="inline-checkbox" id="attach-ai-row"><input id="ai-attach-current" type="checkbox" checked> 创建后加入当前群聊</label>
+        <button class="primary-button" id="ai-submit-button" type="submit">创建 AI</button>
+      </form>
+    </section>
+  </div>
+
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+  <div class="mobile-scrim hidden" id="mobile-scrim"></div>
+  <script src="/static/app.js?v=20260812-8" defer></script>
+</body>
+</html>
