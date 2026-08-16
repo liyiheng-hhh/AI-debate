@@ -54,6 +54,8 @@ class Database:
             conversation_mode TEXT NOT NULL DEFAULT 'centered',
             style TEXT NOT NULL DEFAULT '自然、坦率、像几个人在真实交谈',
             disagreement_level INTEGER NOT NULL DEFAULT 2 CHECK(disagreement_level BETWEEN 1 AND 4),
+            case_id TEXT NOT NULL DEFAULT '',
+            saved INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -93,6 +95,8 @@ class Database:
             traits_json TEXT NOT NULL DEFAULT '{}',
             avatar TEXT NOT NULL DEFAULT '角',
             color TEXT NOT NULL DEFAULT '#2b7fff',
+            source_case_id TEXT NOT NULL DEFAULT '',
+            source_agent_key TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -167,9 +171,61 @@ class Database:
             created_at TEXT NOT NULL,
             completed_at TEXT
         );
+
+        CREATE TABLE IF NOT EXISTS world_events (
+            id TEXT PRIMARY KEY,
+            room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL DEFAULT 'utterance',
+            visibility TEXT NOT NULL DEFAULT 'public',
+            actor_id TEXT REFERENCES participants(id) ON DELETE SET NULL,
+            message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_world_events_room_created
+            ON world_events(room_id, created_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_world_events_message
+            ON world_events(message_id) WHERE message_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS memory_records (
+            id TEXT PRIMARY KEY,
+            room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+            owner_participant_id TEXT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+            event_id TEXT REFERENCES world_events(id) ON DELETE SET NULL,
+            kind TEXT NOT NULL DEFAULT 'observation',
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            last_accessed_at TEXT NOT NULL,
+            importance INTEGER NOT NULL DEFAULT 3,
+            embedding_json TEXT,
+            source_participant_ids_json TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE INDEX IF NOT EXISTS idx_memory_records_owner_created
+            ON memory_records(owner_participant_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_memory_records_event
+            ON memory_records(event_id);
         """
         with self.connect() as connection:
             connection.executescript(schema)
+            agent_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(agent_templates)").fetchall()
+            }
+            if "source_case_id" not in agent_columns:
+                connection.execute(
+                    "ALTER TABLE agent_templates ADD COLUMN source_case_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "source_agent_key" not in agent_columns:
+                connection.execute(
+                    "ALTER TABLE agent_templates ADD COLUMN source_agent_key TEXT NOT NULL DEFAULT ''"
+                )
+            connection.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_test_case_agent
+                ON agent_templates(source_case_id, source_agent_key)
+                WHERE length(trim(source_case_id)) > 0 AND length(trim(source_agent_key)) > 0
+                """
+            )
             participant_columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(participants)").fetchall()
@@ -205,11 +261,19 @@ class Database:
             connection.execute(
                 "UPDATE rooms SET activity_level = 3 WHERE activity_level NOT BETWEEN 1 AND 5"
             )
+            if "case_id" not in room_columns:
+                connection.execute(
+                    "ALTER TABLE rooms ADD COLUMN case_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "saved" not in room_columns:
+                connection.execute(
+                    "ALTER TABLE rooms ADD COLUMN saved INTEGER NOT NULL DEFAULT 0"
+                )
             connection.execute(
-                "UPDATE rooms SET room_type = 'discussion' WHERE room_type NOT IN ('discussion', 'social')"
+                "UPDATE rooms SET room_type = 'discussion' WHERE room_type NOT IN ('discussion', 'social', 'test')"
             )
             connection.execute(
-                "UPDATE rooms SET director_mode = 'hybrid' WHERE room_type = 'social'"
+                "UPDATE rooms SET director_mode = 'hybrid' WHERE room_type IN ('social', 'test')"
             )
             connection.execute(
                 """
@@ -269,16 +333,34 @@ class Database:
             ("traits_json", "traits"),
             ("role_snapshot_json", "role_snapshot"),
             ("dynamic_state_json", "dynamic_state"),
+            ("payload_json", "payload"),
         ):
             if source in result:
                 try:
                     result[target] = json.loads(result.pop(source))
                 except (json.JSONDecodeError, TypeError):
                     result[target] = {}
+        if "source_participant_ids_json" in result:
+            try:
+                parsed = json.loads(result.pop("source_participant_ids_json") or "[]")
+                result["source_participant_ids"] = parsed if isinstance(parsed, list) else []
+            except (json.JSONDecodeError, TypeError):
+                result["source_participant_ids"] = []
+        if "embedding_json" in result:
+            raw = result.pop("embedding_json")
+            if raw:
+                try:
+                    result["embedding"] = json.loads(raw)
+                except (json.JSONDecodeError, TypeError):
+                    result["embedding"] = None
+            else:
+                result["embedding"] = None
         if "enabled" in result:
             result["enabled"] = bool(result["enabled"])
         if "api_key_configured" in result:
             result["api_key_configured"] = bool(result["api_key_configured"])
+        if "saved" in result:
+            result["saved"] = bool(result["saved"])
         return result
 
     def bootstrap_profiles(self, config: AppConfig) -> None:
@@ -388,8 +470,8 @@ class Database:
                 INSERT INTO agent_templates(
                     id, name, default_profile_id, identity, background, expertise,
                     goals, values_text, limitations, communication_style, traits_json,
-                    avatar, color, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    avatar, color, source_case_id, source_agent_key, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     template_id,
@@ -405,6 +487,8 @@ class Database:
                     json.dumps(values.get("traits", {}), ensure_ascii=False),
                     values.get("avatar", "角"),
                     values.get("color", "#2b7fff"),
+                    str(values.get("source_case_id") or "").strip(),
+                    str(values.get("source_agent_key") or "").strip(),
                     now,
                     now,
                 ),
@@ -421,6 +505,8 @@ class Database:
                     name = ?, default_profile_id = ?, identity = ?, background = ?,
                     expertise = ?, goals = ?, values_text = ?, limitations = ?,
                     communication_style = ?, traits_json = ?, avatar = ?, color = ?,
+                    source_case_id = COALESCE(?, source_case_id),
+                    source_agent_key = COALESCE(?, source_agent_key),
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -437,6 +523,8 @@ class Database:
                     json.dumps(values.get("traits", {}), ensure_ascii=False),
                     values.get("avatar", "角"),
                     values.get("color", "#2b7fff"),
+                    values.get("source_case_id"),
+                    values.get("source_agent_key"),
                     utc_now(),
                     template_id,
                 ),
@@ -585,17 +673,29 @@ class Database:
         assert participant is not None
         return participant
 
-    def list_rooms(self) -> list[dict[str, Any]]:
-        query = """
+    def list_rooms(
+        self,
+        *,
+        room_types: Sequence[str] | None = None,
+        saved: bool | None = None,
+    ) -> list[dict[str, Any]]:
+        types = tuple(room_types) if room_types is not None else ("discussion", "social")
+        placeholders = ",".join("?" * len(types))
+        query = f"""
         SELECT r.*,
                (SELECT COUNT(*) FROM messages m WHERE m.room_id = r.id) AS message_count,
                (SELECT content FROM messages m WHERE m.room_id = r.id
                 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS last_message
         FROM rooms r
-        ORDER BY r.updated_at DESC
+        WHERE r.room_type IN ({placeholders})
         """
+        params: list[Any] = list(types)
+        if saved is not None:
+            query += " AND r.saved = ?"
+            params.append(1 if saved else 0)
+        query += " ORDER BY r.updated_at DESC"
         with self.connect() as connection:
-            return [self._row(row) for row in connection.execute(query).fetchall()]  # type: ignore[misc]
+            return [self._row(row) for row in connection.execute(query, params).fetchall()]  # type: ignore[misc]
 
     def get_room(self, room_id: str) -> dict[str, Any] | None:
         with self.connect() as connection:
@@ -637,6 +737,8 @@ class Database:
         user_mode: str = "moderator",
         director_mode: str = "rules",
         activity_level: int = 3,
+        case_id: str = "",
+        saved: bool = False,
     ) -> dict[str, Any]:
         room_id = new_id()
         now = utc_now()
@@ -646,12 +748,13 @@ class Database:
                 INSERT INTO rooms(
                     id, name, topic, room_type, user_mode, director_mode,
                     activity_level, conversation_mode, style, disagreement_level,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    case_id, saved, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     room_id, name, topic, room_type, user_mode, director_mode,
-                    activity_level, conversation_mode, style, disagreement_level, now, now,
+                    activity_level, conversation_mode, style, disagreement_level,
+                    case_id, 1 if saved else 0, now, now,
                 ),
             )
             for index, participant in enumerate(participants):
@@ -725,20 +828,40 @@ class Database:
                 return None
             if participants is not None:
                 for participant in participants:
-                    connection.execute(
-                        """
-                        UPDATE participants
-                        SET display_name = ?, persona = ?, enabled = ?
-                        WHERE id = ? AND room_id = ?
-                        """,
-                        (
-                            participant["display_name"],
-                            participant["persona"],
-                            int(bool(participant.get("enabled", True))),
-                            participant["id"],
-                            room_id,
-                        ),
-                    )
+                    profile_id = str(participant.get("profile_id") or "").strip()
+                    if profile_id:
+                        connection.execute(
+                            """
+                            UPDATE participants
+                            SET display_name = ?, persona = ?, enabled = ?,
+                                profile_id = ?, model_alias = ?
+                            WHERE id = ? AND room_id = ?
+                            """,
+                            (
+                                participant["display_name"],
+                                participant["persona"],
+                                int(bool(participant.get("enabled", True))),
+                                profile_id,
+                                participant.get("model_alias") or profile_id,
+                                participant["id"],
+                                room_id,
+                            ),
+                        )
+                    else:
+                        connection.execute(
+                            """
+                            UPDATE participants
+                            SET display_name = ?, persona = ?, enabled = ?
+                            WHERE id = ? AND room_id = ?
+                            """,
+                            (
+                                participant["display_name"],
+                                participant["persona"],
+                                int(bool(participant.get("enabled", True))),
+                                participant["id"],
+                                room_id,
+                            ),
+                        )
         return self.get_room(room_id)
 
     def update_room_activity(self, room_id: str, activity_level: int) -> dict[str, Any] | None:
@@ -746,6 +869,21 @@ class Database:
             cursor = connection.execute(
                 "UPDATE rooms SET activity_level = ?, updated_at = ? WHERE id = ?",
                 (activity_level, utc_now(), room_id),
+            )
+            if cursor.rowcount == 0:
+                return None
+        return self.get_room(room_id)
+
+    def delete_room(self, room_id: str) -> bool:
+        with self.connect() as connection:
+            cursor = connection.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
+            return cursor.rowcount > 0
+
+    def mark_room_saved(self, room_id: str) -> dict[str, Any] | None:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "UPDATE rooms SET saved = 1, updated_at = ? WHERE id = ?",
+                (utc_now(), room_id),
             )
             if cursor.rowcount == 0:
                 return None
@@ -903,6 +1041,174 @@ class Database:
         assert message is not None
         return message
 
+    def get_world_event_by_message_id(self, message_id: str) -> dict[str, Any] | None:
+        with self.connect() as connection:
+            return self._row(
+                connection.execute(
+                    "SELECT * FROM world_events WHERE message_id = ?",
+                    (message_id,),
+                ).fetchone()
+            )
+
+    def create_world_event(
+        self,
+        *,
+        room_id: str,
+        kind: str = "utterance",
+        visibility: str = "public",
+        actor_id: str | None = None,
+        message_id: str | None = None,
+        payload: dict[str, Any] | None = None,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        event_id = new_id()
+        now = created_at or utc_now()
+        with self.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO world_events(
+                    id, room_id, kind, visibility, actor_id, message_id,
+                    payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    room_id,
+                    kind,
+                    visibility,
+                    actor_id,
+                    message_id,
+                    json.dumps(payload or {}, ensure_ascii=False),
+                    now,
+                ),
+            )
+        event = self.get_world_event(event_id)
+        assert event is not None
+        return event
+
+    def get_world_event(self, event_id: str) -> dict[str, Any] | None:
+        with self.connect() as connection:
+            return self._row(
+                connection.execute(
+                    "SELECT * FROM world_events WHERE id = ?", (event_id,)
+                ).fetchone()
+            )
+
+    def list_world_events(self, room_id: str) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            return [
+                self._row(row)  # type: ignore[misc]
+                for row in connection.execute(
+                    """
+                    SELECT * FROM world_events
+                    WHERE room_id = ?
+                    ORDER BY created_at, rowid
+                    """,
+                    (room_id,),
+                )
+            ]
+
+    def create_memory_records(self, records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not records:
+            return []
+        created_ids: list[str] = []
+        with self.connect() as connection:
+            for record in records:
+                record_id = new_id()
+                created_ids.append(record_id)
+                now = record.get("created_at") or utc_now()
+                connection.execute(
+                    """
+                    INSERT INTO memory_records(
+                        id, room_id, owner_participant_id, event_id, kind, content,
+                        created_at, last_accessed_at, importance, embedding_json,
+                        source_participant_ids_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record_id,
+                        record["room_id"],
+                        record["owner_participant_id"],
+                        record.get("event_id"),
+                        record.get("kind") or "observation",
+                        record["content"],
+                        now,
+                        record.get("last_accessed_at") or now,
+                        int(record.get("importance") or 3),
+                        None,
+                        json.dumps(record.get("source_participant_ids") or [], ensure_ascii=False),
+                    ),
+                )
+        return [item for item_id in created_ids if (item := self.get_memory_record(item_id))]
+
+    def get_memory_record(self, record_id: str) -> dict[str, Any] | None:
+        with self.connect() as connection:
+            return self._row(
+                connection.execute(
+                    "SELECT * FROM memory_records WHERE id = ?", (record_id,)
+                ).fetchone()
+            )
+
+    def list_memory_records(self, owner_participant_id: str) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            return [
+                self._row(row)  # type: ignore[misc]
+                for row in connection.execute(
+                    """
+                    SELECT * FROM memory_records
+                    WHERE owner_participant_id = ?
+                    ORDER BY created_at, rowid
+                    """,
+                    (owner_participant_id,),
+                )
+            ]
+
+    def list_memory_records_for_event(self, event_id: str) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            return [
+                self._row(row)  # type: ignore[misc]
+                for row in connection.execute(
+                    "SELECT * FROM memory_records WHERE event_id = ?",
+                    (event_id,),
+                )
+            ]
+
+    def set_event_importance(self, event_id: str, importance: int) -> None:
+        score = max(1, min(10, int(importance)))
+        with self.connect() as connection:
+            connection.execute(
+                "UPDATE memory_records SET importance = ? WHERE event_id = ?",
+                (score, event_id),
+            )
+            row = connection.execute(
+                "SELECT payload_json FROM world_events WHERE id = ?",
+                (event_id,),
+            ).fetchone()
+            payload: dict[str, Any] = {}
+            if row is not None:
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except json.JSONDecodeError:
+                    payload = {}
+            payload["importance"] = score
+            payload["importance_scored"] = True
+            connection.execute(
+                "UPDATE world_events SET payload_json = ? WHERE id = ?",
+                (json.dumps(payload, ensure_ascii=False), event_id),
+            )
+
+    def touch_memory_accessed(self, record_ids: Sequence[str], *, accessed_at: str | None = None) -> None:
+        ids = [item for item in record_ids if item]
+        if not ids:
+            return
+        now = accessed_at or utc_now()
+        placeholders = ",".join("?" * len(ids))
+        with self.connect() as connection:
+            connection.execute(
+                f"UPDATE memory_records SET last_accessed_at = ? WHERE id IN ({placeholders})",
+                (now, *ids),
+            )
+
     def get_participant(self, participant_id: str) -> dict[str, Any] | None:
         with self.connect() as connection:
             return self._row(
@@ -911,14 +1217,35 @@ class Database:
                     SELECT p.*, ap.provider, ap.model_name, ap.base_url,
                            ap.temperature, ap.max_output_tokens, ap.legacy_alias,
                            COALESCE(s.api_key, '') AS api_key,
-                           (length(trim(COALESCE(s.api_key, ''))) > 0) AS api_key_configured
+                           (length(trim(COALESCE(s.api_key, ''))) > 0) AS api_key_configured,
+                           ai.role_snapshot_json, ai.dynamic_state_json
                     FROM participants p
                     LEFT JOIN ai_profiles ap ON ap.id = p.profile_id
                     LEFT JOIN ai_profile_secrets s ON s.profile_id = p.profile_id
+                    LEFT JOIN agent_instances ai ON ai.participant_id = p.id
                     WHERE p.id = ?
                     """,
                     (participant_id,),
                 ).fetchone()
+            )
+
+    def update_participant_persona(self, participant_id: str, persona: str) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                "UPDATE participants SET persona = ? WHERE id = ?",
+                (persona, participant_id),
+            )
+
+    def update_dynamic_state(self, participant_id: str, dynamic_state: dict[str, Any]) -> None:
+        now = utc_now()
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE agent_instances
+                SET dynamic_state_json = ?, updated_at = ?
+                WHERE participant_id = ?
+                """,
+                (json.dumps(dynamic_state, ensure_ascii=False), now, participant_id),
             )
 
     def create_turn(
@@ -999,17 +1326,143 @@ class Database:
         if room is None:
             return None
         messages = self.list_messages(room_id)
-        lines = [f"# {room['name']}", "", f"> 议题：{room['topic']}", ""]
+        lines = [f"# {room['name']}", ""]
+        lines.extend(_export_scene_config(room))
+        lines.extend(_export_people_config(room))
+        lines.extend(["## 聊天记录", ""])
+        if not messages:
+            lines.append("（尚无发言）")
+            lines.append("")
         for message in messages:
-            lines.extend(
-                [
-                    f"## {message['sender_name']}",
-                    "",
-                    message["content"],
-                    "",
-                ]
-            )
+            heading = message["sender_name"]
+            created = str(message.get("created_at") or "").strip()
+            if created:
+                heading = f"{heading} · {created}"
+            lines.extend([f"### {heading}", "", message["content"], ""])
         return "\n".join(lines).rstrip() + "\n"
+
+
+_ROLE_FIELD_LABELS = (
+    ("identity", "身份"),
+    ("background", "经历"),
+    ("expertise", "知识与经验"),
+    ("goals", "长期目标"),
+    ("values_text", "价值取向"),
+    ("limitations", "局限与盲区"),
+    ("communication_style", "表达习惯"),
+)
+_ROOM_TYPE_LABELS = {
+    "discussion": "群聊",
+    "social": "社会模拟",
+    "test": "测试场景",
+}
+_MODE_LABELS = {"centered": "有中心讨论", "uncentered": "无中心讨论"}
+_USER_MODE_LABELS = {"moderator": "调节者", "participant": "普通参与者"}
+_DIRECTOR_LABELS = {"rules": "规则", "llm": "模型", "hybrid": "混合"}
+_ACTIVITY_LABELS = {1: "很低", 2: "较低", 3: "适中", 4: "活跃", 5: "很活跃"}
+_DISAGREEMENT_LABELS = {1: "温和", 2: "平衡", 3: "尖锐", 4: "红队"}
+_TRAIT_LABELS = {
+    "openness": "开放性",
+    "initiative": "主动性",
+    "cooperation": "合作倾向",
+    "conflict_sensitivity": "冲突敏感度",
+}
+
+
+def _kv_lines(pairs: Sequence[tuple[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for label, value in pairs:
+        text = str(value or "").strip()
+        if not text:
+            continue
+        if "\n" in text:
+            lines.extend([f"- {label}：", "", text, ""])
+        else:
+            lines.append(f"- {label}：{text}")
+    if lines and lines[-1] != "":
+        lines.append("")
+    return lines
+
+
+def _level_label(raw: Any, labels: dict[int, str]) -> str | None:
+    try:
+        return labels.get(int(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def _case_for_room(room: dict[str, Any]):
+    case_id = str(room.get("case_id") or "").strip()
+    if not case_id:
+        return None
+    from .scenes.catalog import CASES_BY_ID
+    return CASES_BY_ID.get(case_id)
+
+
+def _export_scene_config(room: dict[str, Any]) -> list[str]:
+    room_type = str(room.get("room_type") or "discussion")
+    live = room_type in {"social", "test"}
+    topic_label = "现实场景" if live else "议题"
+    style_label = "现场气氛" if live else "讨论气氛"
+    case = _case_for_room(room) if room_type == "test" else None
+    pairs: list[tuple[str, Any]] = [
+        ("类型", _ROOM_TYPE_LABELS.get(room_type, room_type)),
+        ("场景编号", room.get("case_id")),
+        ("测试目标", getattr(case, "goal", "")),
+        (topic_label, room.get("topic")),
+        (style_label, room.get("style")),
+        ("交流模式", _MODE_LABELS.get(str(room.get("conversation_mode") or ""), room.get("conversation_mode"))),
+        ("用户参与", _USER_MODE_LABELS.get(str(room.get("user_mode") or ""), room.get("user_mode"))),
+        ("Director", _DIRECTOR_LABELS.get(str(room.get("director_mode") or ""), room.get("director_mode"))),
+        ("活跃度", _level_label(room.get("activity_level"), _ACTIVITY_LABELS)),
+        ("分歧强度", _level_label(room.get("disagreement_level"), _DISAGREEMENT_LABELS)),
+        ("创建时间", room.get("created_at")),
+    ]
+    lines = ["## 场景配置", ""]
+    lines.extend(_kv_lines(pairs))
+    observations = tuple(getattr(case, "observations", ()) or ())
+    if observations:
+        lines.append("- 观察项：")
+        for item in observations:
+            lines.append(f"  - {item}")
+        lines.append("")
+    return lines
+
+
+def _export_people_config(room: dict[str, Any]) -> list[str]:
+    lines = ["## 人物初始配置", ""]
+    participants = room.get("participants") or []
+    if not participants:
+        lines.extend(["（无参与者）", ""])
+        return lines
+    case = _case_for_room(room) if str(room.get("room_type") or "") == "test" else None
+    agents_by_name = {agent.name: agent for agent in getattr(case, "agents", ())}
+    for participant in participants:
+        snapshot = participant.get("role_snapshot") or {}
+        name = snapshot.get("name") or participant.get("display_name") or "未命名"
+        lines.append(f"### {name}")
+        lines.append("")
+        pairs: list[tuple[str, Any]] = [
+            ("场景内称呼", participant.get("display_name")),
+            ("模型", participant.get("model_name") or participant.get("model_alias")),
+        ]
+        if snapshot:
+            for key, label in _ROLE_FIELD_LABELS:
+                pairs.append((label, snapshot.get(key)))
+            traits = snapshot.get("traits") or {}
+            if traits:
+                rendered = "；".join(
+                    f"{_TRAIT_LABELS.get(key, key)} {value}/100"
+                    for key, value in traits.items()
+                )
+                pairs.append(("长期倾向", rendered))
+            private = tuple(getattr(agents_by_name.get(name), "private_knowledge", ()) or ())
+            if private:
+                pairs.append(("仅该人物知道的信息", "；".join(private)))
+        else:
+            pairs.append(("思考倾向", participant.get("persona")))
+        lines.extend(_kv_lines(pairs))
+    return lines
 
 
 def default_participants(config: AppConfig) -> list[dict[str, Any]]:

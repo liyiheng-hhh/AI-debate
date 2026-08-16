@@ -1,22 +1,40 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import re
 import time
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
+from .agents import memory
+from .agents import state as agent_state
+from .agents.events import observation_text, utterance_payload
+from .agents.importance import DEFAULT_IMPORTANCE, score_importance, score_payloads
+from .agents.reflection import (
+    REFLECTION_THRESHOLD,
+    generate_insights,
+    pending_observations,
+    should_reflect,
+)
+from .agents.models import (
+    draft_agent,
+    instance_from_template,
+    normalize_template_text,
+    public_participant,
+    role_persona,
+    validate_agent_template,
+)
 from .config import AppConfig
 from .database import Database
+from .scenes.catalog import CASES_BY_ID
+from .dialogue import generate as generate_dialogue
+from .dialogue.context import prepare as prepare_context
+from .dialogue.prompts import build_scene_expand_messages
 from .llms import GatewayError, ModelGateway
-from .prompts import (
-    build_model_messages,
-    build_summary_messages,
-    choose_dialogue_act,
-    resolve_conversation_activity,
-)
+from .scenes import is_live_scene
+from .simulation.director import select as select_speaker
+from .simulation.perception import Perception
 
 
 class NotFoundError(LookupError):
@@ -30,14 +48,6 @@ class ValidationError(ValueError):
 class DiscussionService:
     CONVERSATION_MODES = {"centered", "uncentered"}
 
-    @staticmethod
-    def _public_participant(participant: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "id": participant["id"],
-            "display_name": participant["display_name"],
-            "avatar": participant["avatar"],
-            "color": participant["color"],
-        }
     def __init__(
         self,
         config: AppConfig,
@@ -47,9 +57,9 @@ class DiscussionService:
         self.config = config
         self.database = database
         self.gateway = gateway
+        self.perception = Perception()
         # 角色生成、场景扩写和高层 Director 共用同一个本地模型，串行可避免显存争抢。
         self._local_model_lock = asyncio.Lock()
-        self._director_cache: dict[str, dict[str, Any]] = {}
 
     @staticmethod
     def _local_qwen(display_name: str, *, temperature: float, max_output_tokens: int) -> dict[str, Any]:
@@ -82,16 +92,6 @@ class DiscussionService:
                 max_output_tokens=max_output_tokens,
                 response_format={"type": "json_object"} if json_output else None,
             )
-
-    @staticmethod
-    def _json_object(content: str) -> dict[str, Any]:
-        cleaned = content.strip()
-        if cleaned.startswith("```"):
-            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE)
-        parsed = json.loads(cleaned)
-        if not isinstance(parsed, dict):
-            raise json.JSONDecodeError("expected object", cleaned, 0)
-        return parsed
 
     def ensure_default_room(self) -> dict[str, Any]:
         self.database.bootstrap_profiles(self.config)
@@ -167,70 +167,88 @@ class DiscussionService:
         return [self._decorate_profile(profile) for profile in self.database.list_profiles()]
 
     def list_agent_templates(self) -> list[dict[str, Any]]:
-        return self.database.list_agent_templates()
-
-    @staticmethod
-    def _validate_agent_template(values: dict[str, Any]) -> None:
-        if not str(values.get("name", "")).strip():
-            raise ValidationError("角色名称不能为空。")
-        traits = values.get("traits") or {}
-        allowed = {"openness", "initiative", "cooperation", "conflict_sensitivity"}
-        if set(traits) - allowed:
-            raise ValidationError("角色倾向中包含未知字段。")
-        if any(not isinstance(value, int) or not 0 <= value <= 100 for value in traits.values()):
-            raise ValidationError("角色倾向必须是 0 到 100 的整数。")
+        return [self._decorate_agent_template(item) for item in self.database.list_agent_templates()]
 
     def create_agent_template(self, **values: Any) -> dict[str, Any]:
-        self._validate_agent_template(values)
+        try:
+            validate_agent_template(values)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
         if self.database.get_profile(values["default_profile_id"]) is None:
             raise ValidationError("默认模型配置不存在。")
-        for key in (
-            "name", "identity", "background", "expertise", "goals", "values_text",
-            "limitations", "communication_style",
-        ):
-            values[key] = str(values.get(key, "")).strip()
-        values["avatar"] = str(values.get("avatar", "角")).strip()[:3] or "角"
-        return self.database.create_agent_template(**values)
+        return self._decorate_agent_template(
+            self.database.create_agent_template(**normalize_template_text(values))
+        )
 
     def update_agent_template(self, template_id: str, **values: Any) -> dict[str, Any]:
-        self._validate_agent_template(values)
+        try:
+            validate_agent_template(values)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
         if self.database.get_profile(values["default_profile_id"]) is None:
             raise ValidationError("默认模型配置不存在。")
-        for key in (
-            "name", "identity", "background", "expertise", "goals", "values_text",
-            "limitations", "communication_style",
-        ):
-            values[key] = str(values.get(key, "")).strip()
-        values["avatar"] = str(values.get("avatar", "角")).strip()[:3] or "角"
-        template = self.database.update_agent_template(template_id, **values)
+        template = self.database.update_agent_template(
+            template_id, **normalize_template_text(values)
+        )
         if template is None:
             raise NotFoundError("角色不存在。")
+        return self._decorate_agent_template(template)
+
+    def _decorate_agent_template(self, template: dict[str, Any] | None) -> dict[str, Any] | None:
+        if template is None:
+            return None
+        case_id = str(template.get("source_case_id") or "").strip()
+        title = ""
+        if case_id:
+            case = CASES_BY_ID.get(case_id)
+            title = case.title if case else case_id
+        template["source_case_title"] = title
         return template
 
-    @staticmethod
-    def _role_persona(template: dict[str, Any]) -> str:
-        labels = (
-            ("identity", "身份"),
-            ("background", "经历"),
-            ("expertise", "知识与经验"),
-            ("goals", "长期目标"),
-            ("values_text", "价值取向"),
-            ("limitations", "局限与盲区"),
-            ("communication_style", "表达习惯"),
-        )
-        lines = [f"{label}：{template[key]}" for key, label in labels if template.get(key)]
-        traits = template.get("traits") or {}
-        if traits:
-            names = {
-                "openness": "开放性", "initiative": "主动性",
-                "cooperation": "合作倾向", "conflict_sensitivity": "冲突敏感度",
-            }
-            rendered = "；".join(f"{names.get(key, key)} {value}/100" for key, value in traits.items())
-            lines.append(f"长期倾向（是软倾向，不是行为命令）：{rendered}")
-        lines.append("保持角色有限知识与独立判断；不知道的事情可以不知道，不要把角色卡当作每轮必须展示的清单。")
-        return "\n".join(lines)
+    def _template_write_payload(self, template: dict[str, Any], **overrides: Any) -> dict[str, Any]:
+        payload = {
+            "name": template["name"],
+            "default_profile_id": template["default_profile_id"],
+            "identity": template.get("identity", ""),
+            "background": template.get("background", ""),
+            "expertise": template.get("expertise", ""),
+            "goals": template.get("goals", ""),
+            "values_text": template.get("values_text", ""),
+            "limitations": template.get("limitations", ""),
+            "communication_style": template.get("communication_style", ""),
+            "traits": template.get("traits") or {},
+            "avatar": template.get("avatar", "角"),
+            "color": template.get("color", "#2b7fff"),
+            "source_case_id": template.get("source_case_id") or "",
+            "source_agent_key": template.get("source_agent_key") or "",
+        }
+        payload.update(overrides)
+        return payload
 
-    def create_social_room(
+    def _sync_test_template_models(
+        self,
+        existing: dict[str, dict[str, Any]],
+        participants: Sequence[dict[str, Any]],
+    ) -> None:
+        for participant in participants:
+            profile_id = str(participant.get("profile_id") or "").strip()
+            if not profile_id:
+                continue
+            current = existing.get(str(participant.get("id") or ""))
+            template_id = str((current or {}).get("agent_template_id") or "").strip()
+            if not template_id:
+                continue
+            template = self.database.get_agent_template(template_id)
+            if template is None or not str(template.get("source_case_id") or "").strip():
+                continue
+            if template.get("default_profile_id") == profile_id:
+                continue
+            self.update_agent_template(
+                template_id,
+                **self._template_write_payload(template, default_profile_id=profile_id),
+            )
+
+    async def create_social_room(
         self,
         *,
         name: str,
@@ -239,61 +257,123 @@ class DiscussionService:
         agent_template_ids: Sequence[str],
         user_mode: str = "moderator",
         activity_level: int = 3,
+        room_type: str = "social",
+        case_id: str = "",
     ) -> dict[str, Any]:
-        if not name.strip():
-            raise ValidationError("场景名称不能为空。")
-        if user_mode not in {"moderator", "participant"}:
-            raise ValidationError("未知的用户参与方式。")
-        if activity_level not in {1, 2, 3, 4, 5}:
-            raise ValidationError("活跃度必须在 1 到 5 之间。")
-        if not agent_template_ids:
-            raise ValidationError("社会模拟场景至少需要一位角色。")
-        if len(agent_template_ids) != len(set(agent_template_ids)):
-            raise ValidationError("同一个角色不能被重复邀请。")
-        participants: list[dict[str, Any]] = []
-        names: set[str] = set()
-        for template_id in agent_template_ids:
-            template = self.database.get_agent_template(template_id)
-            if template is None:
-                raise ValidationError("选择了不存在的角色。")
-            folded_name = template["name"].casefold()
-            if folded_name in names:
-                raise ValidationError("同一场景中的角色名称不能重复。")
-            names.add(folded_name)
-            snapshot = {
-                key: template.get(key)
-                for key in (
-                    "name", "identity", "background", "expertise", "goals",
-                    "values_text", "limitations", "communication_style", "traits",
-                    "avatar", "color", "default_profile_id",
-                )
-            }
-            participants.append({
-                "profile_id": template["default_profile_id"],
-                "agent_template_id": template["id"],
-                "model_alias": template["default_profile_id"],
-                "display_name": template["name"],
-                "avatar": template["avatar"],
-                "color": template["color"],
-                "persona": self._role_persona(template),
-                "role_snapshot": snapshot,
-                "dynamic_state": {
-                    "belief": {}, "interest": 50, "mood": "neutral",
-                    "energy": 70, "confidence": 50,
-                },
-            })
-        return self.database.create_room(
-            name=name.strip(),
-            topic=topic.strip(),
-            style=style.strip() or "自然的面对面交谈，允许停顿、误解、合作和分歧",
-            disagreement_level=2,
-            participants=participants,
-            conversation_mode="uncentered",
-            room_type="social",
+        room = None
+        async for event in self.stream_create_social_room(
+            name=name,
+            topic=topic,
+            style=style,
+            agent_template_ids=agent_template_ids,
             user_mode=user_mode,
-            director_mode="hybrid",
             activity_level=activity_level,
+            room_type=room_type,
+            case_id=case_id,
+        ):
+            if event.get("type") == "done":
+                room = event.get("room")
+        if room is None:
+            raise ValidationError("创建场景失败。")
+        return room
+
+    async def stream_create_social_room(
+        self,
+        *,
+        name: str,
+        topic: str,
+        style: str,
+        agent_template_ids: Sequence[str],
+        user_mode: str = "moderator",
+        activity_level: int = 3,
+        room_type: str = "social",
+        case_id: str = "",
+    ) -> AsyncIterator[dict[str, Any]]:
+        participants = self._prepare_social_participants(
+            agent_template_ids,
+            user_mode=user_mode,
+            activity_level=activity_level,
+            room_type=room_type,
+            name=name,
         )
+        room = None
+        finished = False
+        try:
+            estimated = _estimate_memory_steps(topic, participants)
+            total = 2 + estimated
+            yield {
+                "type": "start",
+                "phase": "room",
+                "current": 0,
+                "total": total,
+                "percent": 0,
+                "label": "正在创建场景…",
+            }
+            room = self.database.create_room(
+                name=name.strip(),
+                topic=topic.strip(),
+                style=style.strip() or "自然的面对面交谈，允许停顿、误解、合作和分歧",
+                disagreement_level=2,
+                participants=participants,
+                conversation_mode="uncentered",
+                room_type=room_type,
+                user_mode=user_mode,
+                director_mode="hybrid",
+                activity_level=activity_level,
+                case_id=case_id,
+            )
+            payloads = _initial_memory_payloads(room)
+            names = {
+                str(item.get("id") or ""): str(item.get("display_name") or "角色")
+                for item in room.get("participants") or []
+            }
+            total = 2 + len(payloads)
+            room_id = room["id"]
+            yield _init_progress(
+                current=1,
+                total=total,
+                phase="room",
+                label="场景已建立，正在写入角色记忆…",
+                room_id=room_id,
+            )
+            if payloads:
+                scored: list[dict[str, Any]] = []
+                for index, payload in enumerate(payloads):
+                    owner = names.get(str(payload.get("owner_participant_id") or ""), "角色")
+                    yield _init_progress(
+                        current=2 + index,
+                        total=total,
+                        phase="memory",
+                        label=_memory_progress_label(payload, owner),
+                        room_id=room_id,
+                    )
+                    item = dict(payload)
+                    item["importance"] = await score_importance(
+                        content=str(item.get("content") or ""),
+                        complete=self._local_complete,
+                    )
+                    scored.append(item)
+                self.database.create_memory_records(scored)
+            yield _init_progress(
+                current=total,
+                total=total,
+                phase="complete",
+                label="初始化完成",
+                room_id=room_id,
+            )
+            finished = True
+            yield {
+                "type": "done",
+                "room": room,
+                "percent": 100,
+                "current": total,
+                "total": total,
+                "label": "初始化完成",
+                "room_id": room_id,
+            }
+        finally:
+            if room is not None and not finished:
+                self.database.delete_room(room["id"])
 
     async def generate_agent_draft(
         self,
@@ -305,75 +385,22 @@ class DiscussionService:
         idea = idea.strip()
         if not idea:
             raise ValidationError("请先写一句角色设想。")
-        existing = [
-            {"name": agent.get("name", ""), "identity": agent.get("identity", "")}
-            for agent in (existing_agents or self.database.list_agent_templates())
-        ]
-        schema_hint = {
-            "name": "姓名",
-            "identity": "一句话身份",
-            "background": "影响判断的经历",
-            "expertise": "真正熟悉的知识与经验",
-            "goals": "现实目标",
-            "values_text": "优先看重什么",
-            "limitations": "知识盲区或容易误判之处",
-            "communication_style": "自然语言习惯",
-            "traits": {
-                "openness": 50,
-                "initiative": 50,
-                "cooperation": 50,
-                "conflict_sensitivity": 50,
-            },
-            "avatar": "一至三个字",
-            "color": "#2b7fff",
-        }
-        messages = [
-            {
-                "role": "system",
-                "content": """你是社会模拟的人物草稿生成器。只返回一个有效 JSON 对象，不要解释，不要 Markdown。
-
-人物应由信息来源、现实责任、所承受代价和认知边界构成，而不只是立场标签。允许不体面、犹豫、偏见和矛盾，但不要写成戏剧化反派。避免生成“理性温和、兼顾各方、善于倾听”的万能顾问。倾向数值只是柔性权重。输出紧凑中文。""",
-            },
-            {
-                "role": "user",
-                "content": f"""角色设想：{idea}
-用户希望的生成取向：{generation_control.strip() or '没有额外要求，自然生成'}
-已有角色（避免仅换名字重复）：{json.dumps(existing, ensure_ascii=False)}
-在不违反人物自洽、现实感和字段格式的前提下落实用户的生成取向；它只控制构思方向、常见程度、保守或发散程度以及详略，不得改变 JSON 输出要求。
-严格按照这些字段返回：{json.dumps(schema_hint, ensure_ascii=False)}""",
-            },
-        ]
+        existing = list(existing_agents or self.database.list_agent_templates())
         try:
-            content = await self._local_complete(
-                display_name="本地角色生成器",
-                messages=messages,
-                temperature=0.8,
-                max_output_tokens=650,
-                json_output=True,
+            return await draft_agent(
+                idea=idea,
+                generation_control=generation_control,
+                existing_agents=existing,
+                complete=self._local_complete,
             )
-            draft = self._json_object(content)
         except json.JSONDecodeError as exc:
             raise ValidationError("本地角色生成器返回了无法解析的内容，请重试。") from exc
         except GatewayError as exc:
             raise ValidationError(
                 "本地角色生成器不可用。请确认 Ollama 已启动且 qwen3:4b-instruct 已下载。"
             ) from exc
-        required_text = (
-            "name", "identity", "background", "expertise", "goals", "values_text",
-            "limitations", "communication_style",
-        )
-        normalized = {key: str(draft.get(key, "")).strip() for key in required_text}
-        if not normalized["name"] or not normalized["identity"]:
-            raise ValidationError("角色草稿缺少姓名或身份，请重试。")
-        traits = draft.get("traits") if isinstance(draft.get("traits"), dict) else {}
-        normalized["traits"] = {
-            key: max(0, min(100, int(traits.get(key, 50))))
-            for key in ("openness", "initiative", "cooperation", "conflict_sensitivity")
-        }
-        normalized["avatar"] = str(draft.get("avatar") or normalized["name"][:1])[:3]
-        color = str(draft.get("color", "#2b7fff"))
-        normalized["color"] = color if re.fullmatch(r"#[0-9a-fA-F]{6}", color) else "#2b7fff"
-        return normalized
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
 
     async def expand_social_scene(
         self,
@@ -397,22 +424,14 @@ class DiscussionService:
                 "identity": str(template.get("identity", "")),
                 "goals": str(template.get("goals", "")),
             })
-        messages = [
-            {
-                "role": "system",
-                "content": """你是现实社会模拟的场景扩写器。把用户的粗略设想扩写为可直接开始面对面交谈的公共背景，输出300至600字中文纯文本。
-
-应自然交代时间地点、参与者为何在场、此前发生了什么、可确认的事实、现实利益与约束、尚不确定的信息，以及眼下需要处理的问题。每个细节都应影响参与者的判断或行动；优先写期限、权限、费用、程序、已有承诺和信息缺口。不要使用斜阳、陈设、天气、神态等无功能的文学渲染，不要写成小说、剧本、主持稿或分点报告；不要生成角色台词、心理活动和结局。不要为了戏剧性擅自加入犯罪、阴谋或极端事故。若给出已选角色，只说明他们合理在场的缘由，不替他们预设立场。所有内容都是在场者可共同获知的公共背景；暂不制造私密信息或信息差。直接从可核实的场景事实写起，只输出场景正文。""",
-            },
-            {
-                "role": "user",
-                "content": f"粗略场景设想：\n{idea}\n\n用户希望的扩写取向：{generation_control.strip() or '没有额外要求，采用适中的现实细节'}\n\n已选角色：{json.dumps(roles, ensure_ascii=False) if roles else '尚未选择'}\n\n在不虚构私密信息、不替角色预设立场的前提下落实扩写取向；它可以控制发散或保守、常见或小众、篇幅和细节密度，但不能取消现实自洽与公共背景边界。",
-            },
-        ]
         try:
             expanded = await self._local_complete(
                 display_name="本地场景扩写器",
-                messages=messages,
+                messages=build_scene_expand_messages(
+                    idea=idea,
+                    generation_control=generation_control,
+                    roles=roles,
+                ),
                 temperature=0.75,
                 max_output_tokens=900,
             )
@@ -425,9 +444,58 @@ class DiscussionService:
             raise ValidationError("本地场景扩写器没有返回内容，请重试。")
         return {"scene": expanded}
 
+    def _prepare_social_participants(
+        self,
+        agent_template_ids: Sequence[str],
+        *,
+        user_mode: str,
+        activity_level: int,
+        room_type: str,
+        name: str,
+    ) -> list[dict[str, Any]]:
+        if not name.strip():
+            raise ValidationError("场景名称不能为空。")
+        if user_mode not in {"moderator", "participant"}:
+            raise ValidationError("未知的用户参与方式。")
+        if activity_level not in {1, 2, 3, 4, 5}:
+            raise ValidationError("活跃度必须在 1 到 5 之间。")
+        if room_type not in {"social", "test"}:
+            raise ValidationError("未知的场景类型。")
+        if not agent_template_ids:
+            raise ValidationError("社会模拟场景至少需要一位角色。")
+        if len(agent_template_ids) != len(set(agent_template_ids)):
+            raise ValidationError("同一个角色不能被重复邀请。")
+        participants: list[dict[str, Any]] = []
+        names: set[str] = set()
+        for template_id in agent_template_ids:
+            template = self.database.get_agent_template(template_id)
+            if template is None:
+                raise ValidationError("选择了不存在的角色。")
+            folded_name = template["name"].casefold()
+            if folded_name in names:
+                raise ValidationError("同一场景中的角色名称不能重复。")
+            names.add(folded_name)
+            participants.append(instance_from_template(template))
+        return participants
+
+    async def _ensure_initial_memories(self, room: dict[str, Any], participant: dict[str, Any]) -> None:
+        stored = self.database.list_memory_records(participant["id"])
+        if any(item.get("kind") in memory.CORE_KINDS for item in stored):
+            return
+        payloads = memory.initial_memory_payloads(room=room, participant=participant)
+        if payloads:
+            scored = await score_payloads(payloads, complete=self._local_complete)
+            self.database.create_memory_records(scored)
+        snapshot = participant.get("role_snapshot") or {}
+        if snapshot:
+            slim = role_persona(snapshot)
+            if slim != (participant.get("persona") or ""):
+                self.database.update_participant_persona(participant["id"], slim)
+                participant["persona"] = slim
+
     def update_activity_level(self, room_id: str, activity_level: int) -> dict[str, Any]:
         room = self.get_room_or_raise(room_id)
-        if room.get("room_type") != "social":
+        if not is_live_scene(room):
             raise ValidationError("只有社会模拟场景支持活跃度。")
         if activity_level not in {1, 2, 3, 4, 5}:
             raise ValidationError("活跃度必须在 1 到 5 之间。")
@@ -435,9 +503,132 @@ class DiscussionService:
         assert updated is not None
         return updated
 
+    def _sync_states(
+        self,
+        participants: Sequence[dict[str, Any]],
+        observation,
+        *,
+        speaker_id: str | None = None,
+    ) -> None:
+        for participant in participants:
+            updated = agent_state.update(
+                participant.get("dynamic_state") or {},
+                observation,
+                participant_id=participant["id"],
+                just_spoke=participant["id"] == speaker_id,
+            )
+            self.database.update_dynamic_state(participant["id"], updated)
+            participant["dynamic_state"] = updated
+
+    def ingest_utterance(
+        self, room: dict[str, Any], message: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        if not is_live_scene(room) or message.get("sender_type") == "system":
+            return None
+        existing = self.database.get_world_event_by_message_id(message["id"])
+        if existing is not None:
+            return existing
+        actor_id = message.get("sender_id")
+        event = self.database.create_world_event(
+            room_id=room["id"],
+            kind="utterance",
+            visibility="public",
+            actor_id=actor_id,
+            message_id=message["id"],
+            payload=utterance_payload(message),
+            created_at=message.get("created_at"),
+        )
+        text = observation_text(
+            speaker_name=str(message.get("sender_name") or ""),
+            content=str(message.get("content") or ""),
+        )
+        source_ids = [actor_id] if actor_id else []
+        owners = [item for item in room.get("participants") or [] if item.get("enabled", True)]
+        self.database.create_memory_records(
+            [
+                {
+                    "room_id": room["id"],
+                    "owner_participant_id": item["id"],
+                    "event_id": event["id"],
+                    "kind": "observation",
+                    "content": text,
+                    "importance": DEFAULT_IMPORTANCE,
+                    "source_participant_ids": source_ids,
+                    "created_at": event["created_at"],
+                }
+                for item in owners
+            ]
+        )
+        return event
+
+    async def remember_utterance(
+        self,
+        room: dict[str, Any],
+        message: dict[str, Any],
+        *,
+        threshold: int = REFLECTION_THRESHOLD,
+    ) -> dict[str, Any] | None:
+        event = self.ingest_utterance(room, message)
+        if event is None:
+            return None
+        payload = event.get("payload") or {}
+        if not payload.get("importance_scored"):
+            text = observation_text(
+                speaker_name=str(message.get("sender_name") or ""),
+                content=str(message.get("content") or ""),
+            )
+            importance = await score_importance(content=text, complete=self._local_complete)
+            self.database.set_event_importance(event["id"], importance)
+        await self._reflect_if_needed(room, threshold=threshold)
+        return self.database.get_world_event(event["id"])
+
+    async def _reflect_if_needed(
+        self,
+        room: dict[str, Any],
+        *,
+        threshold: int = REFLECTION_THRESHOLD,
+    ) -> dict[str, list[dict[str, Any]]]:
+        created: dict[str, list[dict[str, Any]]] = {}
+        if not is_live_scene(room):
+            return created
+        for participant in room.get("participants") or []:
+            if not participant.get("enabled", True):
+                continue
+            records = self.database.list_memory_records(participant["id"])
+            if not should_reflect(records, threshold=threshold):
+                continue
+            pending = pending_observations(records)
+            insights = await generate_insights(
+                observations=pending,
+                participant=participant,
+                complete=self._local_complete,
+            )
+            if not insights:
+                continue
+            sources: list[str] = []
+            for item in pending:
+                sources.extend(str(value) for value in (item.get("source_participant_ids") or []) if value)
+            created[participant["id"]] = self.database.create_memory_records(
+                await score_payloads(
+                    [
+                        {
+                            "room_id": room["id"],
+                            "owner_participant_id": participant["id"],
+                            "event_id": None,
+                            "kind": "reflection",
+                            "content": insight,
+                            "source_participant_ids": list(dict.fromkeys(sources)),
+                        }
+                        for insight in insights
+                    ],
+                    complete=self._local_complete,
+                )
+            )
+        return created
+
     async def select_social_speaker(self, room_id: str) -> dict[str, Any]:
         room = self.get_room_or_raise(room_id)
-        if room.get("room_type") != "social":
+        if not is_live_scene(room):
             raise ValidationError("这个场景不是社会模拟。")
         if self.database.has_active_turn(room_id):
             raise ValidationError("当前已有角色正在发言。")
@@ -445,138 +636,20 @@ class DiscussionService:
         if not participants:
             raise ValidationError("场景中没有可发言角色。")
         messages = self.database.list_messages(room_id, limit=12)
-        recent_ids = [message.get("sender_id") for message in messages if message.get("sender_type") == "ai"]
-        ai_count = len(recent_ids)
-        latest_user_id = next(
-            (message["id"] for message in reversed(messages) if message.get("sender_type") == "moderator"),
-            None,
+        observation = await self.perception.observe(
+            room=room,
+            participants=participants,
+            messages=messages,
+            complete=self._local_complete,
         )
-        cached = self._director_cache.get(room_id)
-        should_analyze = (
-            cached is None
-            or cached.get("latest_user_id") != latest_user_id
-            or ai_count - int(cached.get("ai_count", 0)) >= 3
+        speaker = select_speaker(
+            room=room,
+            participants=participants,
+            messages=messages,
+            observation=observation,
         )
-        analysis_source = "cached_hybrid"
-        if should_analyze:
-            role_context = []
-            for item in participants:
-                snapshot = item.get("role_snapshot") or {}
-                role_context.append({
-                    "id": item["id"],
-                    "name": item["display_name"],
-                    "identity": snapshot.get("identity", ""),
-                    "goals": snapshot.get("goals", ""),
-                    "limitations": snapshot.get("limitations", ""),
-                    "traits": snapshot.get("traits", {}),
-                    "state": item.get("dynamic_state") or {},
-                })
-            public_transcript = [
-                {"speaker": item["sender_name"], "type": item["sender_type"], "content": item["content"]}
-                for item in messages[-10:]
-            ]
-            prompt = [
-                {
-                    "role": "system",
-                    "content": """你是现实社会模拟的高层情景观察器，不是主持人、编剧或角色。只返回有效 JSON 对象。
-
-判断当前面对面交谈的群体注意力、紧张程度，以及各角色此刻自然开口的相对倾向。考虑专业相关性、现实利益、是否受到质疑、兴趣和关系线索；允许沉默。不要决定角色说什么，不安排攻击、剧情或结局，不因“应该公平”而把分数强行拉平。
-
-返回字段：situation（一句当前态势）、attention（最多3个短语数组）、tension（0到1）、speaker_scores（以给定角色id为键、0到1为值）、reason（一句判断依据）。不要返回其他字段。""",
-                },
-                {
-                    "role": "user",
-                    "content": f"现实场景：{room.get('topic', '')}\n现场气氛：{room.get('style', '')}\n角色：{json.dumps(role_context, ensure_ascii=False, separators=(',', ':'))}\n近期现场发言：{json.dumps(public_transcript, ensure_ascii=False, separators=(',', ':'))}",
-                },
-            ]
-            try:
-                content = await self._local_complete(
-                    display_name="本地混合 Director",
-                    messages=prompt,
-                    temperature=0.25,
-                    max_output_tokens=420,
-                    json_output=True,
-                )
-                raw = self._json_object(content)
-                raw_scores = raw.get("speaker_scores") if isinstance(raw.get("speaker_scores"), dict) else {}
-                valid_ids = {item["id"] for item in participants}
-                speaker_scores = {
-                    key: max(0.0, min(1.0, float(value)))
-                    for key, value in raw_scores.items()
-                    if key in valid_ids and isinstance(value, (int, float))
-                }
-                if not speaker_scores:
-                    raise ValueError("missing speaker scores")
-                analysis = {
-                    "situation": str(raw.get("situation", "")).strip()[:240],
-                    "attention": [str(item).strip()[:80] for item in raw.get("attention", [])[:3]]
-                    if isinstance(raw.get("attention"), list) else [],
-                    "tension": max(0.0, min(1.0, float(raw.get("tension", 0.5)))),
-                    "speaker_scores": speaker_scores,
-                    "reason": str(raw.get("reason", "")).strip()[:240],
-                    "latest_user_id": latest_user_id,
-                    "ai_count": ai_count,
-                }
-                self._director_cache[room_id] = analysis
-                cached = analysis
-                analysis_source = "hybrid"
-            except (GatewayError, json.JSONDecodeError, TypeError, ValueError):
-                analysis_source = "rules_fallback"
-                if cached is None:
-                    cached = {}
-        model_scores = cached.get("speaker_scores", {}) if cached else {}
-        consecutive = 0
-        if recent_ids:
-            for sender_id in reversed(recent_ids):
-                if sender_id == recent_ids[-1]:
-                    consecutive += 1
-                else:
-                    break
-        scored: list[tuple[float, dict[str, Any], list[str]]] = []
-        for participant in participants:
-            snapshot = participant.get("role_snapshot") or {}
-            traits = snapshot.get("traits") or {}
-            state = participant.get("dynamic_state") or {}
-            initiative = float(traits.get("initiative", 50))
-            energy = float(state.get("energy", 70))
-            score = 0.7 + initiative / 100 + energy / 180
-            reasons = ["当前可参与"]
-            if participant["id"] in model_scores:
-                social_fit = float(model_scores[participant["id"]])
-                score *= 0.65 + social_fit * 0.8
-                if social_fit >= 0.7:
-                    reasons.append("与当前情景关联较强")
-            turns_ago = None
-            for index, sender_id in enumerate(reversed(recent_ids), start=1):
-                if sender_id == participant["id"]:
-                    turns_ago = index
-                    break
-            if turns_ago is None:
-                score += 1.1
-                reasons.append("近期尚未发言")
-            elif turns_ago == 1:
-                score *= 0.18 if len(participants) > 1 else 1.0
-                reasons.append("刚刚发言，机会降低")
-                if consecutive >= 2:
-                    score *= 0.1
-            elif turns_ago >= len(participants):
-                score += 0.65
-                reasons.append("已经等待数轮")
-            seed = f"{room_id}:{len(messages)}:{participant['id']}".encode("utf-8")
-            jitter = int.from_bytes(hashlib.sha256(seed).digest()[:2], "big") / 65535
-            score *= 0.85 + jitter * 0.3
-            scored.append((score, participant, reasons))
-        scored.sort(key=lambda item: item[0], reverse=True)
-        _, participant, reasons = scored[0]
-        return {
-            "participant": self._public_participant(participant),
-            "reason": "；".join(reasons),
-            "activity_level": int(room.get("activity_level", 3)),
-            "director_source": analysis_source,
-            "situation": str((cached or {}).get("situation", "")),
-            "attention": (cached or {}).get("attention", []),
-            "tension": (cached or {}).get("tension"),
-        }
+        self._sync_states(participants, observation)
+        return speaker
 
     @staticmethod
     def _validate_profile_values(
@@ -643,6 +716,13 @@ class DiscussionService:
             raise NotFoundError("群聊不存在。")
         return room
 
+    def discard_room(self, room_id: str) -> dict[str, Any]:
+        self.get_room_or_raise(room_id)
+        if self.database.list_messages(room_id, limit=1):
+            raise ValidationError("场景已经有对话，不能丢弃。")
+        self.database.delete_room(room_id)
+        return {"ok": True, "id": room_id}
+
     @staticmethod
     def _mentions(
         content: str, participants: Sequence[dict[str, Any]]
@@ -684,7 +764,7 @@ class DiscussionService:
                 raise ValidationError("引用的消息不属于当前群聊。")
         mentions = self._mentions(content, room["participants"])
         sender_name = "主持人"
-        if room.get("room_type") == "social":
+        if is_live_scene(room):
             sender_name = "我" if room.get("user_mode") == "participant" else "调节者"
         message = self.database.add_message(
             room_id=room_id,
@@ -694,6 +774,7 @@ class DiscussionService:
             reply_to_id=reply_to_id,
             metadata={"mention_ids": [participant["id"] for participant in mentions]},
         )
+        self.ingest_utterance(room, message)
         return message, mentions
 
     def update_room(
@@ -707,29 +788,47 @@ class DiscussionService:
         conversation_mode: str,
         participants: Sequence[dict[str, Any]] | None,
     ) -> dict[str, Any]:
-        self.get_room_or_raise(room_id)
+        room = self.get_room_or_raise(room_id)
         if not name.strip():
             raise ValidationError("群聊名称不能为空。")
         if disagreement_level not in {1, 2, 3, 4}:
             raise ValidationError("分歧强度必须在 1 到 4 之间。")
         if conversation_mode not in self.CONVERSATION_MODES:
             raise ValidationError("未知的对话模式。")
+        existing: dict[str, dict[str, Any]] = {}
         if participants is not None:
-            existing_ids = {
-                participant["id"]
-                for participant in self.get_room_or_raise(room_id)["participants"]
+            existing = {
+                participant["id"]: participant
+                for participant in room["participants"]
             }
+            live = is_live_scene(room)
+            assigned: list[str] = []
             for participant in participants:
-                if participant.get("id") not in existing_ids:
+                if participant.get("id") not in existing:
                     raise ValidationError("参与者不属于当前群聊。")
                 if not str(participant.get("display_name", "")).strip():
                     raise ValidationError("参与者名称不能为空。")
+                profile_id = str(participant.get("profile_id") or "").strip()
+                if profile_id:
+                    profile = self.database.get_profile(profile_id)
+                    if profile is None:
+                        raise ValidationError("选择了不存在的模型配置。")
+                    participant["profile_id"] = profile_id
+                    participant["model_alias"] = profile.get("legacy_alias") or profile_id
+                    assigned.append(profile_id)
+                else:
+                    participant.pop("profile_id", None)
+                    current = existing[participant["id"]].get("profile_id")
+                    if current:
+                        assigned.append(str(current))
             names = [
                 str(participant["display_name"]).strip().casefold()
                 for participant in participants
             ]
             if len(names) != len(set(names)):
                 raise ValidationError("同一群聊中的参与者名称不能重复。")
+            if not live and len(assigned) != len(set(assigned)):
+                raise ValidationError("同一群聊中每个模型配置只能加入一次。")
         updated = self.database.update_room(
             room_id,
             name=name.strip(),
@@ -740,6 +839,8 @@ class DiscussionService:
             participants=participants,
         )
         assert updated is not None
+        if participants is not None and room.get("room_type") == "test":
+            self._sync_test_template_models(existing, participants)
         return updated
 
     def room_payload(self, room_id: str) -> dict[str, Any]:
@@ -752,6 +853,11 @@ class DiscussionService:
                     or self.config.models[alias].api_key
                 )
         room["messages"] = self.database.list_messages(room_id)
+        if room.get("room_type") == "test" and room.get("case_id"):
+            from .scenes.catalog import CASES_BY_ID
+            case = CASES_BY_ID.get(str(room["case_id"]))
+            if case is not None:
+                room["test_case"] = case.to_summary()
         return room
 
     def _resolve_turn(
@@ -779,72 +885,6 @@ class DiscussionService:
                 raise ValidationError("重点回应的消息不属于当前群聊。")
         return room, participant, source_message, messages
 
-    def _summary_cut_count(self, messages: Sequence[dict[str, Any]]) -> int:
-        if len(messages) <= 4:
-            return 0
-        character_count = sum(len(str(message.get("content", ""))) for message in messages)
-        over_message_limit = len(messages) > self.config.context_summary_trigger_messages
-        over_character_limit = character_count > self.config.context_summary_trigger_chars
-        if not over_message_limit and not over_character_limit:
-            return 0
-
-        cut_count = max(0, len(messages) - self.config.context_recent_messages)
-        if over_character_limit:
-            cut_count = max(cut_count, len(messages) // 2)
-        return min(cut_count, len(messages) - 4)
-
-    async def _prepare_context(
-        self,
-        *,
-        room: dict[str, Any],
-        participant: dict[str, Any],
-        conversation_activity: str,
-    ) -> tuple[str, list[dict[str, Any]], bool]:
-        summary = self.database.get_context_summary(room["id"])
-        covered_message_id = summary.get("covered_through_message_id") if summary else None
-        messages = self.database.list_messages_after(room["id"], covered_message_id)
-        cut_count = self._summary_cut_count(messages)
-        summary_updated = False
-
-        if cut_count:
-            messages_to_compress = messages[:cut_count]
-            summary_prompt = build_summary_messages(
-                room=room,
-                previous_summary=summary.get("content", "") if summary else "",
-                messages=messages_to_compress,
-                conversation_activity=conversation_activity,
-            )
-            chunks: list[str] = []
-            usage: dict[str, int | None] = {}
-            try:
-                async for event in self.gateway.stream(
-                    participant,
-                    summary_prompt,
-                    max_output_tokens=self.config.context_summary_max_tokens,
-                ):
-                    if event.text:
-                        chunks.append(event.text)
-                    if event.usage:
-                        usage.update(event.usage)
-                content = "".join(chunks).strip()
-                if content:
-                    summary = self.database.upsert_context_summary(
-                        room_id=room["id"],
-                        content=content,
-                        covered_through_message_id=messages_to_compress[-1]["id"],
-                        source_message_count=len(messages_to_compress),
-                        usage=usage,
-                    )
-                    messages = messages[cut_count:]
-                    summary_updated = True
-            except Exception:
-                # 摘要是成本优化层；失败时仍保留正常讨论能力。
-                pass
-
-        if len(messages) > self.config.max_context_messages:
-            messages = messages[-self.config.max_context_messages :]
-        return (summary.get("content", "") if summary else "", messages, summary_updated)
-
     def validate_turn_request(
         self,
         room_id: str,
@@ -864,39 +904,19 @@ class DiscussionService:
         room, participant, source_message, initial_messages = self._resolve_turn(
             room_id, participant_id, source_message_id
         )
-        ai_count = sum(message["sender_type"] == "ai" for message in initial_messages)
-        initial_direction = self.database.get_moderator_boundary_message(
-            room_id, latest=True
-        )
         first_direction = self.database.get_moderator_boundary_message(
             room_id, latest=False
         )
-        mode_topic = str(room.get("topic", "")).strip()
-        if not mode_topic and first_direction:
-            mode_topic = first_direction["content"]
         conversation_mode = str(room.get("conversation_mode", "centered"))
         if conversation_mode not in self.CONVERSATION_MODES:
             conversation_mode = "centered"
         latest_message = initial_messages[-1] if initial_messages else None
-        conversation_activity = resolve_conversation_activity(
-            topic=mode_topic,
-            style=str(room.get("style", "")),
-            moderator_direction=(initial_direction or {}).get("content", ""),
-            latest_message=(latest_message or {}).get("content", ""),
-        )
-        dialogue_act = (
-            "自由参与"
-            if conversation_mode == "uncentered"
-            else choose_dialogue_act(
-                room_id, participant_id, ai_count, conversation_activity
-            )
-        )
         turn = self.database.create_turn(
             room_id=room_id,
             target_participant_id=participant_id,
             source_message_id=source_message["id"] if source_message else None,
             temporary_style=temporary_style,
-            dialogue_act=dialogue_act,
+            dialogue_act="",
         )
         started = time.perf_counter()
         chunks: list[str] = []
@@ -905,46 +925,71 @@ class DiscussionService:
         yield {
             "type": "start",
             "turn_id": turn["id"],
-            "participant": self._public_participant(participant),
-            "dialogue_act": dialogue_act,
+            "participant": public_participant(participant),
             "conversation_mode": conversation_mode,
-            "conversation_activity": conversation_activity,
         }
         try:
             prompt_room = dict(room)
-            first_moderator_message = self.database.get_moderator_boundary_message(
-                room_id, latest=False
-            )
             moderator_direction = self.database.get_moderator_boundary_message(
                 room_id, latest=True
             )
-            if not str(prompt_room.get("topic", "")).strip() and first_moderator_message:
-                prompt_room["topic"] = first_moderator_message["content"]
-            context_summary, messages, summary_updated = await self._prepare_context(
+            if not str(prompt_room.get("topic", "")).strip() and first_direction:
+                prompt_room["topic"] = first_direction["content"]
+            observation = (
+                self.perception.cached(room_id)
+                if is_live_scene(prompt_room)
+                else None
+            )
+            context_summary, recent_messages, summary_updated = await prepare_context(
+                database=self.database,
+                gateway=self.gateway,
+                config=self.config,
                 room=prompt_room,
                 participant=participant,
-                conversation_activity=conversation_activity,
             )
             yield {
                 "type": "context",
                 "summary_updated": summary_updated,
                 "has_summary": bool(context_summary),
-                "recent_message_count": len(messages),
+                "recent_message_count": len(recent_messages),
             }
-            prompt = build_model_messages(
+            latest_actor_id = (latest_message or {}).get("sender_id")
+            stored: list[dict[str, Any]] = []
+            if is_live_scene(prompt_room):
+                await self._ensure_initial_memories(prompt_room, participant)
+                stored = self.database.list_memory_records(participant["id"])
+            since = None
+            if is_live_scene(prompt_room) and latest_message:
+                latest_event = self.database.get_world_event_by_message_id(latest_message["id"])
+                if latest_event is not None:
+                    since = latest_event.get("created_at")
+            memories = memory.retrieve(
+                participant=participant,
+                context_summary=context_summary,
+                messages=recent_messages,
+                observation=observation,
+                memory_records=stored,
+                latest_actor_id=latest_actor_id,
+                since=since,
+            )
+            accessed = [
+                item["id"]
+                for item in (memories.get("decision_memories") or [])
+                + (memories.get("this_round_reflections") or [])
+                if item.get("id")
+            ]
+            if accessed:
+                self.database.touch_memory_accessed(accessed)
+            async for event in generate_dialogue(
+                gateway=self.gateway,
                 room=prompt_room,
                 participant=participant,
-                messages=messages,
+                memories=memories,
                 source_message=source_message,
-                context_summary=context_summary,
                 moderator_direction=moderator_direction,
                 conversation_mode=conversation_mode,
-                conversation_activity=conversation_activity,
-                latest_message=latest_message,
-                dialogue_act=dialogue_act,
                 temporary_style=temporary_style,
-            )
-            async for event in self.gateway.stream(participant, prompt):
+            ):
                 if event.text:
                     chunks.append(event.text)
                     yield {"type": "delta", "text": event.text}
@@ -968,9 +1013,7 @@ class DiscussionService:
                     "profile_id": participant.get("profile_id"),
                     "model_name": participant.get("model_name") or participant.get("model_alias"),
                     "actual_model": actual_model,
-                    "dialogue_act": dialogue_act,
                     "conversation_mode": conversation_mode,
-                    "conversation_activity": conversation_activity,
                     "temporary_style": temporary_style,
                     "usage": usage,
                     "latency_ms": latency_ms,
@@ -982,6 +1025,13 @@ class DiscussionService:
                 usage=usage,
                 latency_ms=latency_ms,
             )
+            if is_live_scene(prompt_room):
+                self._sync_states(
+                    [participant],
+                    observation,
+                    speaker_id=participant["id"],
+                )
+                await self.remember_utterance(prompt_room, message)
             yield {"type": "done", "message": message, "usage": usage}
         except asyncio.CancelledError:
             self.database.finish_turn(
@@ -1012,3 +1062,57 @@ class DiscussionService:
 
     async def close(self) -> None:
         await self.gateway.close()
+
+
+def _initial_memory_payloads(room: dict[str, Any]) -> list[dict[str, Any]]:
+    payloads: list[dict[str, Any]] = []
+    for participant in room.get("participants") or []:
+        payloads.extend(memory.initial_memory_payloads(room=room, participant=participant))
+    return payloads
+
+
+def _estimate_memory_steps(topic: str, participants: Sequence[dict[str, Any]]) -> int:
+    dummy_room = {"id": "_", "topic": topic}
+    total = 0
+    for index, item in enumerate(participants):
+        dummy = dict(item)
+        dummy["id"] = dummy.get("id") or f"p{index}"
+        total += len(memory.initial_memory_payloads(room=dummy_room, participant=dummy))
+    return total
+
+
+def _init_progress(
+    *,
+    current: int,
+    total: int,
+    phase: str,
+    label: str,
+    room_id: str | None = None,
+) -> dict[str, Any]:
+    percent = 0 if total <= 0 else min(100, round(100 * current / total))
+    event = {
+        "type": "progress",
+        "phase": phase,
+        "current": current,
+        "total": total,
+        "percent": percent,
+        "label": label,
+    }
+    if room_id:
+        event["room_id"] = room_id
+    return event
+
+
+def _memory_progress_label(payload: dict[str, Any], name: str) -> str:
+    if payload.get("kind") == memory.SCENE_KIND:
+        return f"正在为{name}写入现场记忆"
+    content = str(payload.get("content") or "")
+    for prefix, title in (
+        ("我自己的经历：", "经历"),
+        ("我真正熟悉的事：", "专长"),
+        ("我眼下在意的目标：", "目标"),
+        ("我看重的东西：", "价值"),
+    ):
+        if content.startswith(prefix):
+            return f"正在为{name}写入{title}记忆"
+    return f"正在为{name}写入自我记忆"

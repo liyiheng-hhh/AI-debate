@@ -65,7 +65,7 @@ class SummaryGateway:
             yield StreamEvent(text="各方围绕成本与收益形成了两种立场。")
         else:
             assert "各方围绕成本与收益形成了两种立场" in messages[1]["content"]
-            assert "最近一次主持人发言是持续的讨论中心" in messages[0]["content"]
+            assert "当前讨论中心" in messages[0]["content"]
             yield StreamEvent(text="综合来看，关键仍是长期净收益。")
 
     async def close(self):

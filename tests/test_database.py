@@ -25,7 +25,16 @@ def test_room_and_message_round_trip(app_config):
     assert loaded is not None
     assert len(loaded["participants"]) == 2
     assert database.list_messages(room["id"])[0]["id"] == message["id"]
-    assert "先讨论生产率" in database.export_room_markdown(room["id"])
+    exported = database.export_room_markdown(room["id"])
+    assert "先讨论生产率" in exported
+    assert "## 场景配置" in exported
+    assert "类型：群聊" in exported
+    assert "议题：是否推行四天工作制" in exported
+    assert "## 人物初始配置" in exported
+    assert "思考倾向：大胆但讲理。" in exported
+    assert "Grok" in exported
+    assert "## 聊天记录" in exported
+    assert "api_key" not in exported
 
 
 def test_rolling_summary_tracks_covered_messages(app_config):
@@ -104,3 +113,12 @@ def test_social_room_keeps_role_snapshot_when_template_changes(app_config):
     assert loaded["participants"][0]["display_name"] == "林岚"
     assert loaded["participants"][0]["role_snapshot"] == snapshot
     assert loaded["participants"][0]["dynamic_state"]["energy"] == 70
+
+    exported = database.export_room_markdown(room["id"])
+    assert "类型：社会模拟" in exported
+    assert "现实场景：旧区更新" in exported
+    assert "身份：社区规划师" in exported
+    assert "### 林岚" in exported
+    assert "修改后的林岚" not in exported
+    assert "## 聊天记录" in exported
+    assert "（尚无发言）" in exported

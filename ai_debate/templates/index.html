@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light">
   <title>{{ app_name }}</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/style.css?v=20260812-7">
+  <link rel="stylesheet" href="/static/style.css?v=20260815-6">
 </head>
 <body>
   <div class="app-shell">
@@ -19,7 +19,7 @@
         </div>
       </div>
 
-      <div class="create-actions">
+      <div class="create-actions" id="main-sidebar-body">
         <button class="new-room-button" id="new-room-button" type="button">
           <span>＋</span> 创建群聊
         </button>
@@ -29,10 +29,23 @@
         <button class="new-room-button" id="agent-library-button" type="button">
           <span>＋</span> 创建角色
         </button>
+        <button class="new-room-button" id="test-mode-button" type="button">
+          <span>◎</span> 测试场景
+        </button>
       </div>
 
-      <div class="sidebar-label">会话与场景</div>
+      <div class="sidebar-label" id="main-sidebar-label">会话与场景</div>
       <nav class="room-list" id="room-list" aria-label="会话与场景列表"></nav>
+
+      <div class="hidden" id="test-sidebar-body">
+        <button class="new-room-button" id="exit-test-mode" type="button">← 返回群聊</button>
+        <div class="sidebar-label">场景目录</div>
+        <nav class="room-list" id="test-catalog-list" aria-label="测试场景目录"></nav>
+        <div class="sidebar-label">已保存记录</div>
+        <nav class="room-list" id="test-saved-list" aria-label="已保存的测试记录"></nav>
+        <div class="sidebar-label">进行中</div>
+        <nav class="room-list" id="test-draft-list" aria-label="未保存的测试会话"></nav>
+      </div>
 
       <div class="sidebar-footer">
         <span class="status-dot"></span>
@@ -51,6 +64,7 @@
           <p id="room-topic">普通消息不会自动触发 AI，点名谁才由谁回答。</p>
         </div>
         <div class="header-actions">
+          <button class="secondary-button hidden" id="save-test-run" type="button">保存记录</button>
           <a class="icon-button" id="export-button" href="#" title="导出 Markdown" aria-label="导出群聊">⇩</a>
           <button class="icon-button" id="settings-button" type="button" title="设置" aria-label="设置">⚙</button>
         </div>
@@ -63,6 +77,12 @@
           <p id="welcome-description">普通消息只进入群聊。输入 <strong>@</strong> 选择一个 AI，或者在下方直接指定下一位发言人。</p>
           <div class="welcome-participants hidden" id="welcome-participants"></div>
           <button class="primary-button hidden" id="welcome-start-button" type="button">▶ 启动自然交谈</button>
+        </div>
+        <div class="test-briefing hidden" id="test-briefing">
+          <span class="eyebrow">TEST SCENE</span>
+          <h3 id="test-briefing-title">选择一个测试场景</h3>
+          <p id="test-briefing-goal">进入后对话从零开始，使用当前配置的真模型，和普通社会场景一样可以发言或启动 Director。</p>
+          <ul id="test-briefing-observations"></ul>
         </div>
         <div class="message-list" id="message-list"></div>
       </section>
@@ -222,11 +242,11 @@
           </label>
           <label>交谈活跃度
             <select id="social-activity-level">
-              <option value="1">很低 · 约 30 秒一轮</option>
-              <option value="2">较低 · 约 18 秒一轮</option>
-              <option value="3" selected>适中 · 约 10 秒一轮</option>
-              <option value="4">活跃 · 约 5 秒一轮</option>
-              <option value="5">很活跃 · 约 2 秒一轮</option>
+              <option value="1">很低 · 约 10 秒一轮</option>
+              <option value="2">较低 · 约 7.5 秒一轮</option>
+              <option value="3" selected>适中 · 约 5 秒一轮</option>
+              <option value="4">活跃 · 约 2.5 秒一轮</option>
+              <option value="5">很活跃 · 紧接下一位</option>
             </select>
           </label>
         </div>
@@ -248,7 +268,7 @@
         <div class="mvp-note">混合 Director 由本地千问理解社会情景，再由规则层分配开口机会；模型异常时自动退回纯规则。</div>
         <div class="scene-form-actions">
           <button class="secondary-button" id="advanced-scene-button" type="button">高级场景</button>
-          <button class="primary-button" type="submit">创建并进入场景</button>
+          <button class="primary-button" id="social-room-submit" type="submit">创建并进入场景</button>
         </div>
       </form>
     </section>
@@ -383,8 +403,25 @@
     </section>
   </div>
 
+  <div class="modal-backdrop hidden locked" id="scene-init-modal">
+    <section class="modal scene-init-modal" role="dialog" aria-modal="true" aria-labelledby="scene-init-title" aria-describedby="scene-init-status">
+      <span class="eyebrow">SCENE INIT</span>
+      <h3 id="scene-init-title">正在初始化场景</h3>
+      <p id="scene-init-status">正在创建场景…</p>
+      <div class="scene-init-progress" id="scene-init-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-labelledby="scene-init-title">
+        <div class="scene-init-progress-bar" id="scene-init-bar"></div>
+      </div>
+      <div class="scene-init-meta">
+        <span id="scene-init-percent">0%</span>
+        <span id="scene-init-step"></span>
+      </div>
+      <button class="secondary-button" id="scene-init-cancel" type="button">取消并退出</button>
+    </section>
+  </div>
+
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
   <div class="mobile-scrim hidden" id="mobile-scrim"></div>
-  <script src="/static/app.js?v=20260812-8" defer></script>
+  <script src="/static/app.js?v=20260815-6" defer></script>
+  <script src="/static/test-mode.js?v=20260815-2" defer></script>
 </body>
 </html>

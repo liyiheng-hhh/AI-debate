@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass
 from typing import Any, AsyncIterator
 
@@ -20,6 +22,16 @@ class GatewayError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.user_message = message
+
+
+def parse_json_object(content: str) -> dict[str, Any]:
+    cleaned = content.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE)
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise json.JSONDecodeError("expected object", cleaned, 0)
+    return parsed
 
 
 class ModelGateway:

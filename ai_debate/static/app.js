@@ -17,6 +17,21 @@ const state = {
 
 const $ = (selector) => document.querySelector(selector);
 
+function profileHost(profile) {
+  try {
+    return new URL(profile?.base_url || "").host.replace(/^www\./, "");
+  } catch (_) {
+    return "";
+  }
+}
+
+function profileLabel(profile, { keyNote = false } = {}) {
+  const host = profileHost(profile);
+  const note = keyNote && profile && !profile.api_key_configured ? " · 未配置密钥" : "";
+  const via = host ? ` · ${host}` : "";
+  return `${profile.display_name} · ${profile.model_name}${via}${note}`;
+}
+
 async function fetchJSON(url, options = {}) {
   const response = await fetch(url, {
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
@@ -55,6 +70,10 @@ function truncate(text, length = 34) {
   if (!text) return "还没有发言";
   const clean = text.replace(/\s+/g, " ").trim();
   return clean.length > length ? `${clean.slice(0, length)}…` : clean;
+}
+
+function isLiveScene(room = state.currentRoom) {
+  return room?.room_type === "social" || room?.room_type === "test";
 }
 
 function participantById(id) {
@@ -123,15 +142,18 @@ function renderCurrentRoom() {
   room.messages = Array.isArray(room.messages) ? room.messages : [];
   room.participants = Array.isArray(room.participants) ? room.participants : [];
   $("#room-title").textContent = room.name;
-  $("#room-topic").textContent = room.topic || (room.room_type === "social" ? "尚未描述现实场景" : "尚未设置固定议题");
-  document.querySelector(".mode-badge").textContent = room.room_type === "social" ? "社会模拟 · MVP" : "单步模式";
-  $("#message-input").placeholder = room.room_type === "social"
+  const topicText = room.topic || (isLiveScene(room) ? "尚未描述现实场景" : "尚未设置固定议题");
+  $("#room-topic").textContent = topicText;
+  $("#room-topic").title = topicText;
+  document.querySelector(".mode-badge").textContent =
+    room.room_type === "test" ? "测试模式" : isLiveScene(room) ? "社会模拟 · MVP" : "单步模式";
+  $("#message-input").placeholder = isLiveScene(room)
     ? (room.user_mode === "participant" ? "以普通参与者身份发言，或使用 @ 点名角色…" : "调节环境或参与讨论，使用 @ 点名角色…")
     : "输入消息，或使用 @ 点名一个 AI…";
   $("#export-button").href = `/api/rooms/${room.id}/export.md`;
   $("#welcome-card").classList.toggle(
     "hidden",
-    room.room_type === "social" || room.messages.length > 0,
+    isLiveScene(room) || room.messages.length > 0,
   );
   const composerPanel = document.querySelector(".composer-panel");
   composerPanel.scrollTop = 0;
@@ -140,6 +162,7 @@ function renderCurrentRoom() {
   renderMessages();
   renderSpeakerButtons();
   renderDirectorControls();
+  if (typeof window.renderTestChrome === "function") window.renderTestChrome(room);
   requestAnimationFrame(() => {
     resetHorizontalLayout();
     if (room.messages.length > 0) scrollToBottom();
@@ -148,7 +171,7 @@ function renderCurrentRoom() {
 
 function renderWelcomeCard() {
   const room = state.currentRoom;
-  if (!room || room.room_type === "social" || room.messages.length > 0) return;
+  if (!room || isLiveScene(room) || room.messages.length > 0) return;
   const card = $("#welcome-card");
   card.classList.remove("social-empty");
   $("#welcome-title").textContent = "开始一场多 AI 讨论";
@@ -162,10 +185,10 @@ function renderWelcomeCard() {
 }
 
 const activityLabels = { 1: "很低", 2: "较低", 3: "适中", 4: "活跃", 5: "很活跃" };
-const activityDelays = { 1: 30000, 2: 18000, 3: 10000, 4: 5000, 5: 2000 };
+const activityDelays = { 1: 10000, 2: 7500, 3: 5000, 4: 2500, 5: 0 };
 
 function renderDirectorControls() {
-  const social = state.currentRoom?.room_type === "social";
+  const social = isLiveScene(state.currentRoom);
   $("#director-row").classList.toggle("hidden", !social);
   if (!social) return;
   const level = Number(state.currentRoom.activity_level || 3);
@@ -190,7 +213,12 @@ function scheduleDirectorTurn(delay = null) {
   if (state.directorTimer) window.clearTimeout(state.directorTimer);
   const level = Number(state.currentRoom.activity_level || 3);
   const wait = delay ?? activityDelays[level];
-  $("#director-next-hint").textContent = `预计 ${Math.round(wait / 1000)} 秒后分配下一次发言机会`;
+  if (wait <= 0) {
+    $("#director-next-hint").textContent = "即将分配下一次发言机会";
+  } else {
+    const seconds = wait / 1000;
+    $("#director-next-hint").textContent = `预计 ${seconds} 秒后分配下一次发言机会`;
+  }
   state.directorTimer = window.setTimeout(runDirectorTurn, wait);
 }
 
@@ -217,7 +245,7 @@ function toggleDirector() {
     stopDirector();
     return;
   }
-  if (state.currentRoom?.room_type !== "social") return;
+  if (!isLiveScene(state.currentRoom)) return;
   state.directorRunning = true;
   state.directorRoomId = state.currentRoom.id;
   renderDirectorControls();
@@ -279,13 +307,21 @@ function messageElement(message, { temporary = false } = {}) {
   time.textContent = temporary ? "正在发言" : formatTime(message.created_at);
   meta.append(name, time);
   const telemetry = message.metadata || {};
+  const called = telemetry.actual_model || telemetry.model_name;
+  if (!temporary && message.sender_type === "ai" && called) {
+    const modelTag = document.createElement("span");
+    modelTag.className = "message-model";
+    modelTag.textContent = called;
+    modelTag.title = `实际调用：${called}`;
+    meta.appendChild(modelTag);
+  }
   if (!temporary && message.sender_type === "ai" && (telemetry.latency_ms || telemetry.usage?.total_tokens)) {
     const stats = document.createElement("span");
     const parts = [];
     if (telemetry.usage?.total_tokens) parts.push(`${telemetry.usage.total_tokens} tokens`);
     if (telemetry.latency_ms) parts.push(`${(telemetry.latency_ms / 1000).toFixed(1)}s`);
     stats.textContent = `· ${parts.join(" · ")}`;
-    stats.title = telemetry.actual_model ? `实际模型：${telemetry.actual_model}` : "本次调用统计";
+    stats.title = called ? `实际调用：${called}` : "本次调用统计";
     meta.appendChild(stats);
   }
 
@@ -667,7 +703,149 @@ function closeMentionMenu() {
 }
 
 function openModal(id) { $(`#${id}`).classList.remove("hidden"); }
-function closeModal(id) { $(`#${id}`).classList.add("hidden"); }
+function closeModal(id) {
+  const node = $(`#${id}`);
+  if (!node || node.classList.contains("locked")) return;
+  node.classList.add("hidden");
+}
+
+const sceneInit = {
+  controller: null,
+  cancelled: false,
+  roomId: null,
+};
+
+function isSceneInitOpen() {
+  return Boolean($("#scene-init-modal") && !$("#scene-init-modal").classList.contains("hidden"));
+}
+
+function showSceneInit(title = "正在初始化场景") {
+  sceneInit.cancelled = false;
+  sceneInit.roomId = null;
+  sceneInit.controller = new AbortController();
+  $("#scene-init-title").textContent = title;
+  $("#scene-init-cancel").disabled = false;
+  updateSceneInit({ percent: 0, label: "正在创建场景…", current: 0, total: 0 });
+  $("#scene-init-modal").classList.remove("hidden");
+}
+
+function hideSceneInit() {
+  $("#scene-init-modal").classList.add("hidden");
+  sceneInit.controller = null;
+}
+
+function cancelSceneInit() {
+  if (!isSceneInitOpen() || sceneInit.cancelled) return;
+  sceneInit.cancelled = true;
+  $("#scene-init-cancel").disabled = true;
+  $("#scene-init-status").textContent = "正在取消并退出…";
+  sceneInit.controller?.abort();
+}
+
+async function discardStartedRoom(roomId) {
+  if (!roomId) return;
+  try {
+    await fetchJSON(`/api/rooms/${roomId}`, { method: "DELETE" });
+  } catch (_) {}
+}
+
+function updateSceneInit(event = {}) {
+  const percent = Math.max(0, Math.min(100, Number(event.percent) || 0));
+  const label = event.label || "正在初始化场景…";
+  const current = Number(event.current) || 0;
+  const total = Number(event.total) || 0;
+  $("#scene-init-status").textContent = label;
+  $("#scene-init-percent").textContent = `${percent}%`;
+  $("#scene-init-step").textContent = total > 0 ? `${Math.min(current, total)} / ${total}` : "";
+  $("#scene-init-bar").style.width = `${percent}%`;
+  const bar = $("#scene-init-progress");
+  bar.setAttribute("aria-valuenow", String(percent));
+  bar.setAttribute("aria-valuetext", label);
+}
+
+async function consumeNDJSON(response, onEvent) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      onEvent(JSON.parse(line));
+    }
+    if (done) break;
+  }
+  if (buffer.trim()) onEvent(JSON.parse(buffer));
+}
+
+async function runSceneInitStream(url, options = {}) {
+  const title = options.title || "正在初始化场景";
+  const cancelMessage = options.cancelMessage || "已取消场景初始化。";
+  showSceneInit(title);
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      signal: sceneInit.controller.signal,
+    });
+    if (!response.ok) {
+      let detail = `请求失败（${response.status}）`;
+      try {
+        const payload = await response.json();
+        detail = payload.detail || detail;
+        if (Array.isArray(detail)) detail = detail.map((item) => item.msg).join("；");
+      } catch (_) {}
+      throw new Error(detail);
+    }
+    let room = null;
+    let failed = null;
+    await consumeNDJSON(response, (event) => {
+      if (event.room_id) sceneInit.roomId = event.room_id;
+      if (event.type === "error") {
+        failed = event.message || "创建场景失败。";
+        return;
+      }
+      updateSceneInit(event);
+      if (event.type === "done") {
+        room = event.room;
+        if (room?.id) sceneInit.roomId = room.id;
+      }
+    });
+    if (sceneInit.cancelled) {
+      await discardStartedRoom(sceneInit.roomId);
+      hideSceneInit();
+      toast(cancelMessage);
+      return null;
+    }
+    if (failed) throw new Error(failed);
+    if (!room?.id) throw new Error("场景已创建，但没有返回完整结果。");
+    await new Promise((resolve) => window.setTimeout(resolve, 280));
+    if (sceneInit.cancelled) {
+      await discardStartedRoom(room.id);
+      hideSceneInit();
+      toast(cancelMessage);
+      return null;
+    }
+    hideSceneInit();
+    return room;
+  } catch (error) {
+    const roomId = sceneInit.roomId;
+    hideSceneInit();
+    if (error?.name === "AbortError" || sceneInit.cancelled) {
+      await discardStartedRoom(roomId);
+      toast(cancelMessage);
+      return null;
+    }
+    throw error;
+  }
+}
+
+window.runSceneInitStream = runSceneInitStream;
+window.isSceneInitOpen = isSceneInitOpen;
 
 function renderNewRoomProfiles() {
   const container = $("#new-room-profiles");
@@ -695,6 +873,14 @@ function renderNewRoomProfiles() {
   }
 }
 
+function isTestAgent(agent) {
+  return Boolean(agent?.source_case_id);
+}
+
+function inviteableAgents() {
+  return (state.agents || []).filter((agent) => !isTestAgent(agent));
+}
+
 function renderAgentLibrary() {
   const container = $("#agent-library-list");
   if (!container) return;
@@ -714,7 +900,12 @@ function renderAgentLibrary() {
     const identity = document.createElement("span");
     identity.textContent = agent.identity || "尚未填写身份";
     const model = document.createElement("small");
-    model.textContent = `默认模型：${agent.model_profile_name} · ${agent.model_name}`;
+    const origin = isTestAgent(agent)
+      ? `测试场景 · ${agent.source_case_title || agent.source_case_id}`
+      : `默认模型：${agent.model_profile_name} · ${agent.model_name}`;
+    model.textContent = isTestAgent(agent)
+      ? `${origin} · ${agent.model_profile_name}`
+      : origin;
     info.append(name, identity, model);
     const edit = makeAction("编辑", () => openAgentForm(agent));
     edit.className = "secondary-button small";
@@ -726,9 +917,10 @@ function renderAgentLibrary() {
 function renderSocialRoomAgents() {
   const container = $("#social-room-agents");
   if (!container) return;
+  const agents = inviteableAgents();
   container.replaceChildren();
-  $("#social-agent-empty").classList.toggle("hidden", state.agents.length > 0);
-  for (const agent of state.agents) {
+  $("#social-agent-empty").classList.toggle("hidden", agents.length > 0);
+  for (const agent of agents) {
     const label = document.createElement("label");
     label.className = "agent-picker-item";
     const checkbox = document.createElement("input");
@@ -763,14 +955,16 @@ function openAgentForm(agent = null) {
   $("#agent-id").value = agent?.id || "";
   $("#agent-generator-idea").value = "";
   $("#agent-generator-control").value = "";
-  $("#agent-modal-title").textContent = agent ? "编辑角色" : "创建角色";
+  $("#agent-modal-title").textContent = agent
+    ? (isTestAgent(agent) ? `编辑角色 · 测试场景「${agent.source_case_title || agent.source_case_id}」` : "编辑角色")
+    : "创建角色";
   $("#agent-submit-button").textContent = agent ? "保存角色" : "创建角色";
   const select = $("#agent-profile");
   select.replaceChildren();
   for (const profile of state.profiles) {
     const option = document.createElement("option");
     option.value = profile.id;
-    option.textContent = `${profile.display_name} · ${profile.model_name}`;
+    option.textContent = profileLabel(profile);
     select.appendChild(option);
   }
   $("#agent-name").value = agent?.name || "";
@@ -875,24 +1069,34 @@ async function createSocialRoom() {
     toast("请至少邀请一位角色。", "error");
     return;
   }
+  if (isSceneInitOpen()) {
+    toast("正在初始化场景，请先取消或等待完成。");
+    return;
+  }
+  const submit = $("#social-room-submit");
+  submit.disabled = true;
   try {
-    const room = await fetchJSON("/api/social-rooms", {
-      method: "POST",
-      body: JSON.stringify({
+    const room = await runSceneInitStream("/api/social-rooms/stream", {
+      title: "正在初始化场景",
+      cancelMessage: "已取消，未进入该场景。",
+      body: {
         name: $("#social-room-name").value.trim(),
         topic: $("#social-room-topic").value.trim(),
         style: $("#social-room-style").value.trim(),
         user_mode: $("#social-user-mode").value,
         activity_level: Number($("#social-activity-level").value),
         agent_template_ids: agentIds,
-      }),
+      },
     });
+    if (!room) return;
     closeModal("social-room-modal");
     $("#social-room-topic").value = "";
     await loadRooms(room.id);
     toast("社会模拟场景已创建。可手动指定角色，也可启动混合 Director。");
   } catch (error) {
     toast(error.message, "error");
+  } finally {
+    submit.disabled = false;
   }
 }
 
@@ -932,6 +1136,7 @@ async function expandSocialScene() {
 function renderProfileList() {
   const container = $("#profile-list");
   container.replaceChildren();
+  const social = isLiveScene();
   const attachedIds = new Set(
     (state.currentRoom?.participants || []).map((participant) => participant.profile_id)
   );
@@ -947,18 +1152,19 @@ function renderProfileList() {
     const title = document.createElement("strong");
     title.textContent = profile.display_name;
     const detail = document.createElement("span");
-    detail.textContent = `${profile.model_name} · ${profile.api_key_configured ? "密钥已配置" : "未配置密钥"}`;
+    const host = profileHost(profile);
+    detail.textContent = `${profile.model_name}${host ? ` · ${host}` : ""} · ${profile.api_key_configured ? "密钥已配置" : "未配置密钥"}`;
     info.append(title, detail);
     const actions = document.createElement("div");
     actions.className = "profile-actions";
     const edit = makeAction("编辑", () => openAIForm(profile));
     edit.className = "secondary-button small";
     actions.appendChild(edit);
-    if (!attachedIds.has(profile.id)) {
+    if (!social && !attachedIds.has(profile.id)) {
       const attach = makeAction("加入群聊", () => attachProfile(profile.id));
       attach.className = "secondary-button small";
       actions.appendChild(attach);
-    } else {
+    } else if (!social) {
       const badge = document.createElement("span");
       badge.className = "attached-badge";
       badge.textContent = "已加入";
@@ -1058,16 +1264,21 @@ async function attachProfile(profileId) {
   }
 }
 
-function openSettings() {
+async function openSettings() {
   if (!state.currentRoom) return;
+  try {
+    state.profiles = await fetchJSON("/api/profiles");
+  } catch (_) {}
   const room = state.currentRoom;
-  const social = room.room_type === "social";
+  const social = isLiveScene(room);
   $("#settings-modal-title").textContent = social ? "场景设置" : "群聊设置";
   $("#settings-name-label").textContent = social ? "场景名称" : "群聊名称";
   $("#settings-topic-label").textContent = social ? "现实场景" : "当前议题";
   $("#settings-style-label").textContent = social ? "现场气氛" : "讨论气氛";
   $("#settings-participants-title").textContent = social ? "在场角色" : "当前群聊参与者";
-  $("#settings-participants-hint").textContent = social ? "角色资料来自进入场景时保存的快照" : "名称和人格可按群聊单独调整";
+  $("#settings-participants-hint").textContent = social
+    ? "角色卡快照不变，可更换这个角色发言时使用的模型"
+    : "名称、人格和模型可按群聊单独调整";
   $("#settings-mode-row").classList.toggle("hidden", social);
   $("#settings-disagreement-row").classList.toggle("hidden", social);
   $("#settings-name").value = room.name;
@@ -1090,12 +1301,45 @@ function openSettings() {
     avatar.textContent = participant.avatar;
     const title = document.createElement("strong");
     title.textContent = participant.display_name;
-    const model = document.createElement("small");
-    model.textContent = `模型：${participant.model_name || participant.model_alias || "未配置"}`;
-    header.append(avatar, title, model);
+    header.append(avatar, title);
+    const snapshotIdentity = participant.role_snapshot?.identity;
+    if (social && snapshotIdentity) {
+      const identity = document.createElement("small");
+      identity.className = "participant-identity";
+      identity.textContent = snapshotIdentity;
+      header.appendChild(identity);
+    }
+    if (!state.profiles.length) {
+      const model = document.createElement("small");
+      model.textContent = `模型：${participant.model_name || participant.model_alias || "未配置"}`;
+      header.appendChild(model);
+    }
 
     const fields = document.createElement("div");
     fields.className = "participant-fields";
+    if (state.profiles.length) {
+      const modelLabel = document.createElement("label");
+      modelLabel.className = "participant-model-row";
+      modelLabel.textContent = "发言模型";
+      const select = document.createElement("select");
+      select.className = "participant-profile";
+      const known = new Set(state.profiles.map((profile) => profile.id));
+      if (participant.profile_id && !known.has(participant.profile_id)) {
+        const missing = document.createElement("option");
+        missing.value = participant.profile_id;
+        missing.textContent = `${participant.model_name || participant.model_alias || "当前模型"}（已不可用）`;
+        select.appendChild(missing);
+      }
+      for (const profile of state.profiles) {
+        const option = document.createElement("option");
+        option.value = profile.id;
+        option.textContent = profileLabel(profile, { keyNote: true });
+        select.appendChild(option);
+      }
+      if (participant.profile_id) select.value = participant.profile_id;
+      modelLabel.appendChild(select);
+      fields.appendChild(modelLabel);
+    }
     const nameLabel = document.createElement("label");
     nameLabel.textContent = social ? "场景内称呼" : "群内名称";
     const nameInput = document.createElement("input");
@@ -1119,12 +1363,17 @@ function openSettings() {
 }
 
 async function saveSettings() {
-  const participants = [...document.querySelectorAll(".participant-card")].map((card) => ({
-    id: card.dataset.participantId,
-    display_name: card.querySelector(".participant-name").value.trim(),
-    persona: card.querySelector(".participant-persona").value.trim(),
-    enabled: true,
-  }));
+  const participants = [...document.querySelectorAll(".participant-card")].map((card) => {
+    const payload = {
+      id: card.dataset.participantId,
+      display_name: card.querySelector(".participant-name").value.trim(),
+      persona: card.querySelector(".participant-persona").value.trim(),
+      enabled: true,
+    };
+    const profileSelect = card.querySelector(".participant-profile");
+    if (profileSelect?.value) payload.profile_id = profileSelect.value;
+    return payload;
+  });
   try {
     const room = await fetchJSON(`/api/rooms/${state.currentRoom.id}`, {
       method: "PUT",
@@ -1142,7 +1391,7 @@ async function saveSettings() {
     closeModal("settings-modal");
     renderCurrentRoom();
     await refreshRoomListOnly();
-    toast(state.currentRoom.room_type === "social" ? "场景设置已保存。" : "群聊设置已保存。")
+    toast(isLiveScene(state.currentRoom) ? "场景设置已保存。" : "群聊设置已保存。")
   } catch (error) {
     toast(error.message, "error");
   }
@@ -1204,6 +1453,7 @@ function bindEvents() {
   $("#new-agent-template-button").addEventListener("click", () => openAgentForm());
   $("#generate-agent-button").addEventListener("click", generateAgentDraft);
   $("#director-toggle").addEventListener("click", toggleDirector);
+  $("#scene-init-cancel").addEventListener("click", cancelSceneInit);
   $("#room-activity").addEventListener("input", (event) => {
     $("#room-activity-output").textContent = activityLabels[Number(event.target.value)];
   });
@@ -1234,7 +1484,7 @@ function bindEvents() {
   });
   document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
     backdrop.addEventListener("mousedown", (event) => {
-      if (event.target === backdrop) closeModal(backdrop.id);
+      if (event.target === backdrop && !backdrop.classList.contains("locked")) closeModal(backdrop.id);
     });
   });
 

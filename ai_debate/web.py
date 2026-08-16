@@ -99,6 +99,7 @@ class ParticipantUpdate(BaseModel):
     display_name: str = Field(min_length=1, max_length=40)
     persona: str = Field(max_length=4_000)
     enabled: bool = True
+    profile_id: str | None = None
 
 
 class RoomUpdate(BaseModel):
@@ -241,6 +242,54 @@ def create_app(
     async def list_rooms() -> list[dict[str, Any]]:
         return db.list_rooms()
 
+    @app.get("/api/test-scenes")
+    async def list_test_scenes() -> list[dict[str, Any]]:
+        from .scenes.runtime import list_catalog
+        return list_catalog()
+
+    @app.get("/api/test-runs")
+    async def list_test_runs() -> list[dict[str, Any]]:
+        from .scenes.runtime import list_runs
+        return list_runs(service)
+
+    @app.post("/api/test-scenes/{case_id}/runs", status_code=201)
+    async def start_test_run(case_id: str) -> dict[str, Any]:
+        from .scenes.runtime import start_run
+        try:
+            return await start_run(service, case_id)
+        except (NotFoundError, ValidationError) as exc:
+            raise _http_error(exc) from exc
+
+    @app.post("/api/test-scenes/{case_id}/runs/stream")
+    async def start_test_run_stream(case_id: str) -> StreamingResponse:
+        from .scenes.runtime import stream_start_run
+
+        async def events() -> AsyncIterator[str]:
+            try:
+                async for event in stream_start_run(service, case_id):
+                    yield json.dumps(event, ensure_ascii=False) + "\n"
+            except ValidationError as exc:
+                yield json.dumps({"type": "error", "message": str(exc)}, ensure_ascii=False) + "\n"
+            except Exception as exc:
+                yield json.dumps(
+                    {"type": "error", "message": f"创建测试场景失败：{str(exc)[:240]}"},
+                    ensure_ascii=False,
+                ) + "\n"
+
+        return StreamingResponse(
+            events(),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/api/test-runs/{room_id}/save")
+    async def save_test_run(room_id: str) -> dict[str, Any]:
+        from .scenes.runtime import save_run
+        try:
+            return save_run(service, room_id)
+        except (NotFoundError, ValidationError) as exc:
+            raise _http_error(exc) from exc
+
     @app.post("/api/rooms", status_code=201)
     async def create_room(payload: RoomCreate) -> dict[str, Any]:
         try:
@@ -251,9 +300,29 @@ def create_app(
     @app.post("/api/social-rooms", status_code=201)
     async def create_social_room(payload: SocialRoomCreate) -> dict[str, Any]:
         try:
-            return service.create_social_room(**payload.model_dump())
+            return await service.create_social_room(**payload.model_dump())
         except (NotFoundError, ValidationError) as exc:
             raise _http_error(exc) from exc
+
+    @app.post("/api/social-rooms/stream")
+    async def create_social_room_stream(payload: SocialRoomCreate) -> StreamingResponse:
+        async def events() -> AsyncIterator[str]:
+            try:
+                async for event in service.stream_create_social_room(**payload.model_dump()):
+                    yield json.dumps(event, ensure_ascii=False) + "\n"
+            except ValidationError as exc:
+                yield json.dumps({"type": "error", "message": str(exc)}, ensure_ascii=False) + "\n"
+            except Exception as exc:
+                yield json.dumps(
+                    {"type": "error", "message": f"创建场景失败：{str(exc)[:240]}"},
+                    ensure_ascii=False,
+                ) + "\n"
+
+        return StreamingResponse(
+            events(),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/api/social-scenes/expand")
     async def expand_social_scene(payload: SceneExpandCreate) -> dict[str, str]:
@@ -283,6 +352,13 @@ def create_app(
         except (NotFoundError, ValidationError) as exc:
             raise _http_error(exc) from exc
 
+    @app.delete("/api/rooms/{room_id}")
+    async def delete_room(room_id: str) -> dict[str, Any]:
+        try:
+            return service.discard_room(room_id)
+        except (NotFoundError, ValidationError) as exc:
+            raise _http_error(exc) from exc
+
     @app.put("/api/rooms/{room_id}")
     async def update_room(room_id: str, payload: RoomUpdate) -> dict[str, Any]:
         try:
@@ -306,6 +382,8 @@ def create_app(
                 content=payload.content,
                 reply_to_id=payload.reply_to_id,
             )
+            room = service.get_room_or_raise(room_id)
+            await service.remember_utterance(room, message)
             return {
                 "message": message,
                 "mentions": [

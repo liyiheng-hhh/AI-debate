@@ -12,12 +12,16 @@ def test_empty_social_scene_has_no_welcome_or_first_speaker_card() -> None:
         encoding="utf-8"
     )
 
-    assert 'room.room_type === "social" || room.messages.length > 0' in app_js
-    assert 'if (!room || room.room_type === "social"' in app_js
+    assert "isLiveScene(room) || room.messages.length > 0" in app_js
+    assert "if (!room || isLiveScene(room)" in app_js
     assert "scene-empty-actions" not in app_js
     assert "让 ${participant.display_name} 先说" not in app_js
     assert "等待第一位角色开口" not in app_js
     assert 'id="welcome-card"' in index_html  # 普通群聊仍保留欢迎卡
+    assert 'id="test-mode-button"' in index_html
+    assert 'id="test-briefing"' in index_html
+    assert "test-mode.js" in index_html
+    assert (ROOT / "ai_debate" / "static" / "test-mode.js").exists()
 
 
 def test_app_shell_uses_percentage_viewport_without_fixed_or_dvh() -> None:
